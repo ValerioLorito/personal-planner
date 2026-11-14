@@ -60,21 +60,15 @@ final class PlannerAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDel
     private var startupGeneration = 0
     private var isTerminating = false
 
-    private func stopExistingServers() {
+    private func stopOwnedServer() {
         if let process = serverProcess, process.isRunning {
             process.terminate()
             process.waitUntilExit()
         }
         serverProcess = nil
-        let killer = Process()
-        killer.executableURL = URL(fileURLWithPath: "/usr/bin/pkill")
-        killer.arguments = ["-f", "planner.cli web"]
-        try? killer.run()
-        killer.waitUntilExit()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        stopExistingServers()
         buildMenu()
         buildWindow()
         NSApp.activate(ignoringOtherApps: true)
@@ -87,7 +81,7 @@ final class PlannerAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDel
 
     func applicationWillTerminate(_ notification: Notification) {
         isTerminating = true
-        stopExistingServers()
+        stopOwnedServer()
         if let handle = logHandle {
             try? handle.close()
         }
@@ -123,6 +117,23 @@ final class PlannerAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDel
         window.makeKeyAndOrderFront(nil)
     }
 
+    private func showStartupError(_ message: String) {
+        startupError = message
+        let escaped = message
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+        let html = """
+        <!doctype html><html><body style="margin:0;padding:48px;background:#0b0f14;color:#e6edf3;font-family:-apple-system,sans-serif;">
+        <div style="max-width:560px;margin:40px auto;padding:24px;border:1px solid #30363d;border-radius:12px;background:#161b22;">
+        <h2 style="margin:0 0 12px;color:#f85149;">Planner backend failed to start</h2>
+        <p style="line-height:1.5;color:#c9d1d9;">\(escaped)</p>
+        <p style="font-size:12px;color:#8b949e;">Check logs at <code>\(kServerLogPath)</code> and press Cmd+R to retry.</p>
+        </div></body></html>
+        """
+        webView?.loadHTMLString(html, baseURL: nil)
+    }
+
     private func bootstrap() {
         startupGeneration += 1
         let generation = startupGeneration
@@ -135,6 +146,7 @@ final class PlannerAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDel
 
         let launched = startServerIfNeeded()
         if !launched {
+            showStartupError("Could not launch /usr/bin/python3 for planner.cli web.")
             return
         }
 
@@ -143,6 +155,12 @@ final class PlannerAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDel
             guard let self = self, generation == self.startupGeneration else { return }
             if reachable {
                 self.loadPlanner()
+            } else {
+                let exited = (self.serverProcess != nil && !(self.serverProcess?.isRunning ?? false))
+                let reason = exited
+                    ? "The Python server exited before listening on port \(kServerPort)."
+                    : "Timed out waiting for local server on port \(kServerPort)."
+                self.showStartupError(reason)
             }
         }
     }
@@ -151,11 +169,11 @@ final class PlannerAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDel
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser.path
         var candidates: [String] = []
-        if let saved = UserDefaults.standard.string(forKey: "PlannerProjectRoot"), !saved.isEmpty {
-            candidates.append(saved)
-        }
         if let configured = Bundle.main.object(forInfoDictionaryKey: "ProjectRoot") as? String, !configured.isEmpty {
             candidates.append(configured)
+        }
+        if let saved = UserDefaults.standard.string(forKey: "PlannerProjectRoot"), !saved.isEmpty {
+            candidates.append(saved)
         }
         candidates.append(contentsOf: [
             "\(home)/Desktop/personal-planner",
@@ -224,11 +242,14 @@ final class PlannerAppDelegate: NSObject, NSApplicationDelegate, WKNavigationDel
     }
 
     private func pollForServer(deadline: Date, completion: @escaping (Bool) -> Void) {
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             while Date() < deadline {
                 if tcpPortOpen(host: kServerHost, port: kServerPort, timeout: kConnectTimeout) {
                     DispatchQueue.main.async { completion(true) }
                     return
+                }
+                if let proc = self?.serverProcess, !proc.isRunning {
+                    break
                 }
                 Thread.sleep(forTimeInterval: 0.2)
             }

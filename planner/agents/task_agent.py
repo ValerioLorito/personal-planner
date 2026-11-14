@@ -48,7 +48,7 @@ Rules for MODE A:
 - Use "realign_subtasks" when the user asks to fix or reorder a task's blocks so that subtasks follow their strict sequential order (1, 2, 3...) chronologically: set "task_id".
 - Use "update_deadline" to change a task's deadline, "rename_task" to rename it, "remove_block" to delete one block, "add_block" to add a new block at new_start..new_end, or "delete_task" to delete the task.
 - TARGET TASK ENFORCEMENT: When "# ACTIVE TARGET TASK (Opened in Drawer): Task #<id>" is present, the user is inside that specific task's detail window. All edits ("move_block", "reschedule_task", etc.) MUST use this exact task_id and its block_id(s). You must NEVER select, edit, or reschedule any other task from other existing open tasks.
-- TASK MATCHING: When no target task is specified and the user asks to move/reschedule a task by name, course, or topic (e.g. "Exercise Sheet 3", "Hybrid Quantum"), find the best matching task in "# Existing open tasks & their blocks" and use its exact "id" as "task_id".
+- TASK MATCHING: When no target task is specified and the user asks to move/reschedule a task by name, course, or topic (e.g. "Exercise Sheet 3", "Hybrid Quantum"), find the best matching task in "# Existing open tasks & their blocks" and use its exact "id" as "task_id". Never fabricate or guess a task_id or block_id that is not listed.
 - CRITICAL FOR "reply": Always use the EXACT title of the task from "# Existing open tasks" when referencing it in "reply" (e.g. "Rescheduled Task #<id> (<exact title>)"). Never attribute a different task's name to a task ID.
 
 === MODE B: PLAN A NEW TASK ===
@@ -60,9 +60,9 @@ Given a new task description you must:
 3. Find the deadline: from the user's words, from the material (e.g. due dates in an assignment PDF),
    or from calendar events (exams, submissions, presentations, PI meetings). If none exists, infer a sensible
    target date and say so.
-4. Estimate the effort in minutes realistically for THIS user — apply the calibration data and beliefs given.
-5. Decide whether to split it into ordered, concrete subtasks (each 20–180 min, each a thing you can finish),
-   its complexity, priority and when it should be worked on (scheduling preferences). If the user explicitly requested a specific date and time slot for the new task (e.g. "on Wednesday from 15:00 to 16:30"), verify that it falls within an available Free window for that day and does not collide with any habit or meeting, then set "fixed_blocks": [{"title": "...", "start": "YYYY-MM-DDTHH:MM", "end": "YYYY-MM-DDTHH:MM"}] inside "scheduling".
+4. Estimate the RAW uncalibrated effort in minutes (do NOT pre-multiply by calibration ratios — the scheduler applies the user's empirical multiplier automatically; use the beliefs for constraints and preferences).
+5. Decide whether to split it into ordered, concrete subtasks (each 15–180 min, each a thing you can finish),
+   its complexity, priority and when it should be worked on (scheduling preferences). If the user explicitly requested a specific date and time slot for the new task (e.g. "on Wednesday from 15:00 to 16:30"), set it as a hint in "fixed_blocks": [{"title": "...", "start": "YYYY-MM-DDTHH:MM", "end": "YYYY-MM-DDTHH:MM"}] inside "scheduling" (never in the past; if busy, the scheduler will move it to the nearest free slot).
 
 The final object for MODE B must have this shape:
 {
@@ -72,7 +72,7 @@ The final object for MODE B must have this shape:
   "summary": "<what the task really involves, 2–4 sentences grounded in the material>",
   "files": [{"path": "<path relative to the category root>", "why": "<what it told you>"}],
   "complexity": "S|M|L|XL",
-  "estimate_minutes": <int, total>,
+  "estimate_minutes": <int, total RAW minutes>,
   "confidence": <0..1>,
   "deadline": "YYYY-MM-DDTHH:MM" or null,
   "deadline_source": "<'user' | 'calendar: <event>' | 'file: <path>' | 'inferred: <why>'>",
@@ -80,9 +80,9 @@ The final object for MODE B must have this shape:
   "deep_work": true|false,
   "subtasks": [{"title": "...", "minutes": <int>, "notes": "<what exactly to do>"}],
   "scheduling": {"earliest": "YYYY-MM-DD" or null, "preferred_time": "morning|afternoon|evening|any",
-                 "max_block_minutes": <30..180>, "spread": true|false, "notes": "<timing reasoning>",
+                 "max_block_minutes": <15..180>, "spread": true|false, "notes": "<timing reasoning>",
                  "fixed_blocks": [{"title": "...", "start": "YYYY-MM-DDTHH:MM", "end": "YYYY-MM-DDTHH:MM"}] or null},
-  "rationale": "<why this estimate, split and timing; mention calibration and deadline>"
+  "rationale": "<why this raw estimate, split and timing; mention deadline>"
 }
 Complexity guide: S < 1h, M 1–3h, L 3–8h, XL > 8h. Priority 1 = urgent/important.
 The subtasks' minutes must sum to estimate_minutes (one subtask if it should not be split).
@@ -214,28 +214,44 @@ def build_context(app, task: dict) -> str:
     else:
         parts.append("(none)")
 
-    scope = hint or "thesis"
-    parts += ["", "# Calibration (how long things really took this user)", memory.calibration_text(app.db, scope),
-              "", "# Beliefs about this user", memory.beliefs_text(app.db, ["global", "habits", scope])]
+    scope = hint or ""
+    belief_scopes = [s for s in ("global", scope) if s]
+    parts += ["", "# Calibration (scheduler applies this automatically to your raw estimates)",
+              memory.calibration_text(app.db, scope or None),
+              "", "# Beliefs about this user", memory.beliefs_text(app.db, belief_scopes)]
 
-    from ..scheduler import Scheduler
-    parts += ["", "# Free working time windows per day (strictly within work days %s, %s–%s; non-overlapping)" % (
-        ",".join("MTWTFSS"[d] for d in cfg["work"]["days"]), cfg["work"]["day_start"], cfg["work"]["day_end"])]
-    busy_all = app.busy()
+    from ..scheduler import Scheduler, free_capacity_before
+    w = cfg["work"]
+    parts += ["", "# Free working time windows per day (work days %s, %s–%s; max %dm/day; weekend fallback=%s)" % (
+        ",".join("MTWTFSS"[d] for d in w["days"]), w["day_start"], w["day_end"],
+        int(w.get("max_day_minutes", 360)), "on" if w.get("weekend_if_needed", True) else "off")]
+    busy_all = app.busy(exclude_task_id=target_tid)
+    load = app.day_load()
+    max_day_m = int(w.get("max_day_minutes", 360))
     sch = Scheduler(cfg, busy=busy_all, now=now)
     for day_i in range(14):
         d_day = (now + timedelta(days=day_i)).replace(hour=0, minute=0, second=0, microsecond=0)
-        d_is_work = d_day.weekday() in cfg["work"]["days"]
-        if not d_is_work and not cfg["work"].get("weekend_if_needed", True):
+        d_is_work = d_day.weekday() in w["days"]
+        if not d_is_work and not w.get("weekend_if_needed", True):
             continue
         gaps = sch.gaps(d_day)
-        day_str = d_day.strftime("%Y-%m-%d (%a)")
-        if gaps:
+        day_kind = "workday" if d_is_work else "weekend"
+        day_str = f"{d_day.strftime('%Y-%m-%d (%a)')} [{day_kind}]"
+        rem_cap = max(0, max_day_m - load.get(d_day.strftime("%Y-%m-%d"), 0))
+        if gaps and rem_cap > 0:
             gaps_str = ", ".join(f"{g[0].strftime('%H:%M')}–{g[1].strftime('%H:%M')}" for g in gaps)
-            total_m = sum(int((g[1] - g[0]).total_seconds() // 60) for g in gaps)
-            parts.append(f"- {day_str}: Free [{gaps_str}] ({total_m}m available)")
+            total_m = min(rem_cap, sum(int((g[1] - g[0]).total_seconds() // 60) for g in gaps))
+            parts.append(f"- {day_str}: Free [{gaps_str}] ({total_m}m schedulable, {rem_cap}m daily cap left)")
+        elif gaps:
+            parts.append(f"- {day_str}: Daily task cap reached (0m cap left)")
         else:
             parts.append(f"- {day_str}: Fully booked")
+    if target_row and target_row.get("deadline"):
+        dl_dt = parse_deadline(target_row["deadline"])
+        if dl_dt:
+            cap = free_capacity_before(cfg, busy_all, load, dl_dt, now=now,
+                                       include_weekends=bool(w.get("weekend_if_needed", True)))
+            parts.append(f"- Target deadline capacity before {dl_dt.strftime('%Y-%m-%d %H:%M')}: ~{cap['free_minutes']}m across {cap['work_days']} day(s)")
     return "\n".join(parts)
 
 
@@ -288,21 +304,33 @@ def _conf(v) -> float:
         return 0.5
 
 
+def _as_int(v):
+    try:
+        return int(v)
+    except (TypeError, ValueError):
+        return None
+
+
 def normalize(app, plan: dict, task: dict) -> dict:
     target_tid = task.get("target_task_id")
     if plan.get("mode") == "edit_existing" and isinstance(plan.get("edits"), list):
         edits = []
-        valid_bids = set()
-        if target_tid:
-            valid_bids = {b["id"] for b in app.db.q("SELECT id FROM blocks WHERE task_id=?", (int(target_tid),))}
         for e in plan["edits"]:
             if not isinstance(e, dict):
                 continue
-            if target_tid:
-                e["task_id"] = int(target_tid)
-                if e.get("block_id") and e["block_id"] not in valid_bids and valid_bids:
-                    e["block_id"] = sorted(valid_bids)[0]
-            edits.append(e)
+            item = dict(e)
+            if target_tid is not None:
+                item["task_id"] = int(target_tid)
+            elif "task_id" in item and item["task_id"] is not None:
+                parsed_tid = _as_int(item["task_id"])
+                if parsed_tid is not None:
+                    item["task_id"] = parsed_tid
+            for bk in ("block_id", "other_block_id"):
+                if bk in item and item[bk] is not None:
+                    parsed_bid = _as_int(item[bk])
+                    if parsed_bid is not None:
+                        item[bk] = parsed_bid
+            edits.append(item)
         return {
             "mode": "edit_existing",
             "reply": str(plan.get("reply") or "Updated existing task schedule.")[:600],
@@ -325,7 +353,7 @@ def normalize(app, plan: dict, task: dict) -> dict:
             m = 0
         if m <= 0:
             continue
-        subs.append({"title": str(s.get("title", "Work"))[:140], "minutes": max(10, min(m, 600)),
+        subs.append({"title": str(s.get("title", "Work"))[:140], "minutes": max(15, min(m, 600)),
                      "notes": str(s.get("notes", ""))[:600]})
     try:
         est = int(float(plan.get("estimate_minutes") or 0))
@@ -334,8 +362,34 @@ def normalize(app, plan: dict, task: dict) -> dict:
     if not subs:
         subs = [{"title": str(plan.get("title") or task["input_text"])[:140], "minutes": max(est, 30), "notes": ""}]
     est = sum(s["minutes"] for s in subs)
+    now = datetime.now()
     deadline = parse_deadline(str(plan.get("deadline") or ""))
+    warnings = []
+    if deadline and deadline < now:
+        warnings.append(f"Suggested deadline {deadline.strftime('%Y-%m-%d %H:%M')} is in the past and was ignored.")
+        deadline = None
     sched = plan.get("scheduling") if isinstance(plan.get("scheduling"), dict) else {}
+    max_bm = _as_int(sched.get("max_block_minutes"))
+    if max_bm is not None:
+        max_bm = max(15, min(180, max_bm))
+    valid_fixed = []
+    if isinstance(sched.get("fixed_blocks"), list):
+        for fb in sched["fixed_blocks"]:
+            if not isinstance(fb, dict):
+                continue
+            try:
+                fs = datetime.fromisoformat(str(fb.get("start") or "")[:16])
+                fe = datetime.fromisoformat(str(fb.get("end") or "")[:16])
+            except ValueError:
+                continue
+            if fs.tzinfo is not None:
+                fs = fs.astimezone().replace(tzinfo=None)
+            if fe.tzinfo is not None:
+                fe = fe.astimezone().replace(tzinfo=None)
+            if fe > fs and fe > now:
+                valid_fixed.append({"title": str(fb.get("title") or "Work")[:120],
+                                    "start": fs.strftime("%Y-%m-%dT%H:%M"),
+                                    "end": fe.strftime("%Y-%m-%dT%H:%M")})
     cx = str(plan.get("complexity", "")).upper()
     if cx not in ("S", "M", "L", "XL"):
         cx = "S" if est < 60 else "M" if est <= 180 else "L" if est <= 480 else "XL"
@@ -357,12 +411,13 @@ def normalize(app, plan: dict, task: dict) -> dict:
         "priority": prio,
         "deep_work": bool(plan.get("deep_work")),
         "subtasks": subs,
+        "warnings": warnings,
         "prefs": {"earliest": sched.get("earliest"),
                   "preferred_time": sched.get("preferred_time") if sched.get("preferred_time") in
                   ("morning", "afternoon", "evening", "any") else ("morning" if plan.get("deep_work") else "any"),
-                  "max_block_minutes": sched.get("max_block_minutes"),
+                  "max_block_minutes": max_bm,
                   "spread": sched.get("spread", True) is not False,
-                  "fixed_blocks": sched.get("fixed_blocks") if isinstance(sched.get("fixed_blocks"), list) else None,
+                  "fixed_blocks": valid_fixed or None,
                   "notes": str(sched.get("notes", ""))[:400]},
         "rationale": str(plan.get("rationale", ""))[:1500],
     }
@@ -478,7 +533,6 @@ def heuristic(app, task: dict, reason: str, partial: dict = None) -> dict:
     est = partial.get("estimate_minutes")
     if not est:
         est = 180 if WORDS_L.search(text) else 45 if WORDS_S.search(text) else 90
-        est = int(round(est * memory.ratio(app.db, "task", cat)["ratio"] / 5.0) * 5)
     subs = partial.get("subtasks")
     if not subs:
         subs = [{"title": text[:120], "minutes": est, "notes": ""}]

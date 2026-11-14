@@ -67,7 +67,7 @@ class Calendar:
     def run(self, *args, stdin=None, timeout=40) -> dict:
         kit = self.kit
         if not kit:
-            raise CalendarError("plannerkit is not built — run `bash native/build.sh`")
+            raise CalendarError("plannerkit is not built — run `bash native/build_app.sh`")
         cmd_args = []
         for a in args:
             if isinstance(a, (list, tuple)):
@@ -81,13 +81,25 @@ class Calendar:
         except subprocess.TimeoutExpired:
             raise CalendarError("plannerkit %s timed out" % cmd_name)
         out = (proc.stdout or "").strip().splitlines()
+        if not out:
+            if proc.returncode != 0:
+                msg = (proc.stderr or "").strip()[:200] or f"exit code {proc.returncode}"
+                self.last_error = msg
+                raise CalendarError("plannerkit %s failed: %s" % (cmd_name, msg))
+            raise CalendarError("plannerkit %s returned empty output" % cmd_name)
         try:
-            data = json.loads(out[-1]) if out else {}
+            data = json.loads(out[-1])
         except ValueError:
             raise CalendarError("plannerkit %s: unreadable output %r" % (cmd_name, (proc.stdout or proc.stderr)[:200]))
+        if not isinstance(data, dict):
+            raise CalendarError("plannerkit %s: unexpected JSON %r" % (cmd_name, type(data).__name__))
         if "error" in data:
             self.last_error = data["error"]
             raise CalendarError(data["error"])
+        if proc.returncode != 0:
+            msg = (proc.stderr or "").strip()[:200] or f"exit code {proc.returncode}"
+            self.last_error = msg
+            raise CalendarError("plannerkit %s failed: %s" % (cmd_name, msg))
         return data
 
     # ---- access ----
@@ -144,44 +156,90 @@ class Calendar:
         return made
 
     # ---- reading ----
-    def _load_disk_cache(self) -> list:
+    def _cache_key(self, start: datetime, end: datetime, calendars) -> str:
+        cals = ",".join(sorted(str(c).strip().lower() for c in calendars)) if calendars else "*"
+        return f"{start.strftime('%Y-%m-%d')}|{end.strftime('%Y-%m-%d')}|{cals}"
+
+    def _load_disk_cache(self, start: datetime = None, end: datetime = None, calendars=None) -> list:
         from .config import DATA_DIR
         cache_file = os.path.join(DATA_DIR, "calendar_cache.json")
         if os.path.exists(cache_file):
             try:
                 with open(cache_file, encoding="utf-8") as f:
                     data = json.load(f)
-                    return data.get("events", [])
+                buckets = data.get("buckets") if isinstance(data, dict) else None
+                evs = []
+                if isinstance(buckets, dict):
+                    key = self._cache_key(start, end, calendars) if (start and end) else None
+                    if key and key in buckets:
+                        evs = buckets[key].get("events", [])
+                    elif "*" in [k.split("|")[-1] for k in buckets]:
+                        # Fall back to widest full-calendar bucket and filter by range/calendars
+                        full = [v for k, v in buckets.items() if k.endswith("|*")]
+                        if full:
+                            evs = sorted(full, key=lambda x: x.get("fetched_at", ""), reverse=True)[0].get("events", [])
+                elif isinstance(data, dict) and isinstance(data.get("events"), list):
+                    evs = data.get("events", [])
+                if start and end:
+                    s_iso, e_iso = iso(start), iso(end)
+                    evs = [e for e in evs if (e.get("end") or "") >= s_iso and (e.get("start") or "") <= e_iso]
+                if calendars:
+                    allowed = {str(c).strip().lower() for c in calendars}
+                    evs = [e for e in evs if (e.get("calendar") or "").strip().lower() in allowed]
+                return evs
             except Exception:
                 pass
         return []
 
-    def _save_disk_cache(self, events: list) -> None:
+    def _save_disk_cache(self, events: list, start: datetime = None, end: datetime = None, calendars=None) -> None:
         from .config import DATA_DIR
         cache_file = os.path.join(DATA_DIR, "calendar_cache.json")
         try:
-            with open(cache_file, "w", encoding="utf-8") as f:
-                json.dump({"fetched_at": datetime.now().isoformat(), "events": events}, f)
+            buckets = {}
+            if os.path.exists(cache_file):
+                try:
+                    with open(cache_file, encoding="utf-8") as f:
+                        prev = json.load(f)
+                    if isinstance(prev, dict) and isinstance(prev.get("buckets"), dict):
+                        buckets = prev["buckets"]
+                except Exception:
+                    buckets = {}
+            key = self._cache_key(start, end, calendars) if (start and end) else "default"
+            buckets[key] = {"fetched_at": datetime.now().isoformat(), "events": events}
+            # Keep at most 8 most recent query buckets
+            if len(buckets) > 8:
+                sorted_keys = sorted(buckets.keys(), key=lambda k: buckets[k].get("fetched_at", ""), reverse=True)
+                buckets = {k: buckets[k] for k in sorted_keys[:8]}
+            tmp = cache_file + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"buckets": buckets}, f)
+            os.replace(tmp, cache_file)
         except Exception:
             pass
 
-    def events(self, start: datetime, end: datetime, calendars=None, refresh: bool = False) -> list:
+    def events(self, start: datetime, end: datetime, calendars=None, refresh: bool = False,
+               raise_on_error: bool = False) -> list:
         args = ["events", "--from", iso(start), "--to", iso(end)]
         if calendars:
             args += ["--calendars", json.dumps(list(calendars), ensure_ascii=False)]
         if refresh:
             args.append("--refresh")
         try:
-            evs = self.run(*args, timeout=60).get("events", [])
+            data = self.run(*args, timeout=60)
+            if "events" not in data:
+                raise CalendarError("plannerkit events response missing 'events' key")
+            evs = data["events"]
             self.last_error = ""
-            self._save_disk_cache(evs)
+            self._save_disk_cache(evs, start, end, calendars)
         except CalendarError as e:
             self.last_error = str(e)
-            evs = self._load_disk_cache()
+            if raise_on_error:
+                raise
+            evs = self._load_disk_cache(start, end, calendars)
         ignore = {n.strip().lower() for n in self.cfg["calendars"].get("ignore", [])}
         return [e for e in evs if e.get("calendar", "").strip().lower() not in ignore]
 
-    def window(self, max_age: float = 30.0, refresh: bool = False) -> list:
+    def window(self, max_age: float = 30.0, refresh: bool = False, strict: bool = False) -> list:
         """Events in the watcher window (cached; invalidated on live changes)."""
         w = self.cfg["watch"]
         now = datetime.now()
@@ -190,7 +248,7 @@ class Calendar:
         with self._lock:
             if not refresh and self._snap and time.time() - self._snap[0] < max_age:
                 return self._snap[3]
-        evs = self.events(start, end, refresh=refresh)
+        evs = self.events(start, end, refresh=refresh, raise_on_error=strict)
         with self._lock:
             self._snap = (time.time(), start, end, evs)
         return evs
@@ -211,9 +269,11 @@ class Calendar:
             body["location"] = location
         if recurrence:
             body["recurrence"] = recurrence
-        ev = self.run("create", stdin=body)["event"]
+        res = self.run("create", stdin=body)
+        if "event" not in res or not isinstance(res["event"], dict):
+            raise CalendarError("plannerkit create did not return created event")
         self.invalidate()
-        return ev
+        return res["event"]
 
     def update(self, event_id: str, occurrence=None, span: str = "this",
                item_id: str = None, ext_id: str = None, **fields) -> dict:
@@ -225,9 +285,11 @@ class Calendar:
         if ext_id:
             body["ext_id"] = ext_id
         body.update(fields)
-        ev = self.run("update", stdin=body)["event"]
+        res = self.run("update", stdin=body)
+        if "event" not in res or not isinstance(res["event"], dict):
+            raise CalendarError("plannerkit update did not return updated event")
         self.invalidate()
-        return ev
+        return res["event"]
 
     def delete(self, event_id: str, occurrence=None, span: str = "this",
                item_id: str = None, ext_id: str = None, start: str = None) -> bool:

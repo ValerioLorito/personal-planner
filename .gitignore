@@ -1,5 +1,9 @@
 # Secrets & API Keys
 **/llm_key
+**/llm_key_*
+**/llm_keys.json
+data/llm_key*
+data/llm_keys.json
 .env
 *.key
 *.pem

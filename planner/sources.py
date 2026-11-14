@@ -12,14 +12,16 @@ creates is the text-extraction cache).
 from __future__ import annotations
 
 import fnmatch
+import hashlib
 import json
 import os
 import re
 import threading
+import time
 import zipfile
 from html import unescape
 
-from .config import DATA_DIR, expand
+from .config import DATA_DIR, expand, register_on_save
 
 TEXT_EXT = {".py", ".md", ".txt", ".tex", ".bib", ".json", ".yaml", ".yml", ".toml", ".cfg",
             ".ini", ".sh", ".csv", ".tsv", ".rst", ".js", ".ts", ".html", ".css", ".java",
@@ -28,8 +30,21 @@ TEXT_EXT = {".py", ".md", ".txt", ".tex", ".bib", ".json", ".yaml", ".yml", ".to
 DOC_EXT = {".pdf", ".pptx", ".docx"}
 STOP = {"and", "the", "of", "in", "for", "to", "a", "an", "with", "on", "vu", "vo", "ue", "se"}
 MAX_TEXT_BYTES = 1_500_000
+CACHE_DIR = os.path.join(DATA_DIR, "extract_cache")
 CACHE_PATH = os.path.join(DATA_DIR, "extract_cache.json")
 _cache_lock = threading.Lock()
+_meta_lock = threading.Lock()
+_SOURCES_CACHE = {"key": "", "ts": 0.0, "sources": None, "cats": None}
+
+
+def invalidate_source_cache():
+    with _meta_lock:
+        _SOURCES_CACHE["key"] = ""
+        _SOURCES_CACHE["sources"] = None
+        _SOURCES_CACHE["cats"] = None
+
+
+register_on_save(invalidate_source_cache)
 
 
 class SourceError(Exception):
@@ -47,9 +62,25 @@ def _slug(text: str) -> str:
     return s or "folder"
 
 
+def _cfg_sig(cfg: dict) -> str:
+    relevant = {
+        "sources": cfg.get("sources"),
+        "thesis": cfg.get("thesis"),
+        "university": cfg.get("university"),
+        "calendars": cfg.get("calendars"),
+    }
+    return hashlib.sha1(json.dumps(relevant, sort_keys=True, default=str).encode("utf-8")).hexdigest()
+
+
 def get_configured_sources(cfg: dict) -> list:
     """Returns modular folder sources from cfg['sources'], or synthesizes them
     from legacy cfg['thesis'] and cfg['university'] if cfg['sources'] is not set."""
+    sig = _cfg_sig(cfg)
+    now = time.time()
+    with _meta_lock:
+        if _SOURCES_CACHE["key"] == sig and (now - _SOURCES_CACHE["ts"]) < 15.0 and _SOURCES_CACHE["sources"] is not None:
+            return [dict(s) for s in _SOURCES_CACHE["sources"]]
+
     cals = cfg.get("calendars") or {}
     default_thesis_cal = cals.get("thesis") or "Thesis"
     default_uni_cal = cals.get("university") or "University"
@@ -139,10 +170,21 @@ def get_configured_sources(cfg: dict) -> list:
             "item_count": item_count,
             "subfolders": subfolders_preview[:30],
         })
+    with _meta_lock:
+        if _SOURCES_CACHE["key"] != sig:
+            _SOURCES_CACHE["cats"] = None
+        _SOURCES_CACHE["key"] = sig
+        _SOURCES_CACHE["ts"] = now
+        _SOURCES_CACHE["sources"] = [dict(s) for s in out]
     return out
 
 
 def categories(cfg: dict) -> list:
+    sig = _cfg_sig(cfg)
+    now = time.time()
+    with _meta_lock:
+        if _SOURCES_CACHE["key"] == sig and (now - _SOURCES_CACHE["ts"]) < 15.0 and _SOURCES_CACHE["cats"] is not None:
+            return [dict(c) for c in _SOURCES_CACHE["cats"]]
     out = []
     aliases = (cfg.get("university") or {}).get("aliases") or {}
     for src in get_configured_sources(cfg):
@@ -202,6 +244,10 @@ def categories(cfg: dict) -> list:
                     "skip_dirs": skip_dirs,
                     "source_id": sid,
                 })
+    with _meta_lock:
+        _SOURCES_CACHE["key"] = sig
+        _SOURCES_CACHE["ts"] = now
+        _SOURCES_CACHE["cats"] = [dict(c) for c in out]
     return out
 
 
@@ -219,8 +265,9 @@ def resolve(cat: dict, rel: str) -> str:
     root = cat["root"]
     if not root:
         raise SourceError("folder path is not configured for %s" % cat.get("label", "category"))
-    path = os.path.realpath(os.path.join(root, rel))
-    if os.path.commonpath([root, path]) != root:
+    real_root = os.path.realpath(root)
+    path = os.path.realpath(os.path.join(real_root, rel))
+    if os.path.commonpath([real_root, path]) != real_root:
         raise SourceError("path escapes the %s folder" % cat["label"])
     return path
 
@@ -304,20 +351,60 @@ def iter_files(cfg: dict, cat: dict, rel: str = "", limit: int = 5000):
 
 
 # ---------------------------------------------------------------- reading
-def _load_cache() -> dict:
+MAX_CACHE_ENTRIES = 120
+
+
+def _cache_entry_path(key: str) -> str:
+    h = hashlib.sha256(key.encode("utf-8")).hexdigest()[:32]
+    return os.path.join(CACHE_DIR, f"{h}.txt")
+
+
+def _load_cached_entry(key: str) -> str | None:
+    p = _cache_entry_path(key)
+    if os.path.exists(p):
+        try:
+            with open(p, encoding="utf-8") as f:
+                return f.read()
+        except OSError:
+            return None
+    # One-time read fallback to legacy extract_cache.json
+    if os.path.exists(CACHE_PATH):
+        try:
+            with open(CACHE_PATH, encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict) and key in data:
+                return data[key]
+        except Exception:
+            pass
+    return None
+
+
+def _save_cached_entry(key: str, text: str) -> None:
+    os.makedirs(CACHE_DIR, exist_ok=True)
+    p = _cache_entry_path(key)
+    tmp = p + ".tmp"
     try:
-        with open(CACHE_PATH, encoding="utf-8") as f:
-            return json.load(f)
-    except (OSError, ValueError):
-        return {}
-
-
-def _save_cache(cache: dict) -> None:
-    os.makedirs(DATA_DIR, exist_ok=True)
-    tmp = CACHE_PATH + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cache, f)
-    os.replace(tmp, CACHE_PATH)
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, p)
+        # Bound cache size (LRU-style by mtime)
+        files = []
+        for name in os.listdir(CACHE_DIR):
+            if name.endswith(".txt"):
+                fp = os.path.join(CACHE_DIR, name)
+                try:
+                    files.append((os.path.getmtime(fp), fp))
+                except OSError:
+                    pass
+        if len(files) > MAX_CACHE_ENTRIES:
+            files.sort()
+            for _, old_fp in files[:len(files) - MAX_CACHE_ENTRIES]:
+                try:
+                    os.remove(old_fp)
+                except OSError:
+                    pass
+    except OSError:
+        pass
 
 
 def _xml_text(xml: str) -> str:
@@ -326,15 +413,15 @@ def _xml_text(xml: str) -> str:
 
 
 def extract_text(path: str, calendar=None, max_chars: int = 60000) -> str:
-    """Full text of a file (cached for PDFs/Office files by path+mtime+size)."""
+    """Full text of a file (cached per file key for PDFs/Office files by path+mtime+size)."""
     ext = os.path.splitext(path)[1].lower()
     st = os.stat(path)
     if ext in DOC_EXT:
         key = "%s|%d|%d" % (path, int(st.st_mtime), st.st_size)
         with _cache_lock:
-            cache = _load_cache()
-            if key in cache:
-                return cache[key][:max_chars]
+            cached = _load_cached_entry(key)
+            if cached is not None:
+                return cached[:max_chars]
         text = ""
         if ext == ".pdf":
             if calendar is None:
@@ -343,6 +430,8 @@ def extract_text(path: str, calendar=None, max_chars: int = 60000) -> str:
             text = r.get("text", "")
             if not text.strip():
                 text = "(PDF has no text layer — probably scanned; content unknown)"
+            elif len(text) >= 199_500:
+                text += "\n… [PDF extraction capped at 200,000 characters]"
         else:
             with zipfile.ZipFile(path) as z:
                 if ext == ".docx":
@@ -355,9 +444,7 @@ def extract_text(path: str, calendar=None, max_chars: int = 60000) -> str:
                         parts.append("--- slide %d ---\n%s" % (i, _xml_text(z.read(n).decode("utf-8", "replace"))))
                     text = "\n".join(parts)
         with _cache_lock:
-            cache = _load_cache()
-            cache[key] = text
-            _save_cache(cache)
+            _save_cached_entry(key, text)
         return text[:max_chars]
     if ext == ".ipynb":
         with open(path, encoding="utf-8", errors="replace") as f:
@@ -396,11 +483,18 @@ def read_file(cfg: dict, cat: dict, rel: str, calendar=None, max_chars: int = 12
 
 def search(cfg: dict, cat: dict, query: str, calendar=None, max_hits: int = 30,
            glob: str = "") -> str:
-    q = (query or "").strip()
+    q = (query or "").strip()[:120]
     if not q:
         raise SourceError("empty query")
+    # Guard against nested-quantifier ReDoS patterns; treat `a|b` safely via split+escape unless simple regex
+    unsafe_nested = bool(re.search(r"\([^)]*[+*?][^)]*\)[+*?]", q))
     try:
-        rx = re.compile(q, re.I) if "|" in q or "\\" in q else re.compile(re.escape(q), re.I)
+        if unsafe_nested:
+            rx = re.compile(re.escape(q), re.I)
+        elif "|" in q or "\\" in q:
+            rx = re.compile(q, re.I)
+        else:
+            rx = re.compile(re.escape(q), re.I)
     except re.error:
         rx = re.compile(re.escape(q), re.I)
     hits, scanned_docs = [], 0

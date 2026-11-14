@@ -48,7 +48,10 @@ fi
 /usr/bin/codesign --force --deep --sign - "$APP_PATH"
 
 echo "==> Installing to ~/Applications/Planner.app..."
-/usr/bin/pkill -f "planner.cli web" 2>/dev/null || true
+PORT_PID=$(/usr/sbin/lsof -tiTCP:8765 -sTCP:LISTEN 2>/dev/null || true)
+if [ -n "$PORT_PID" ]; then
+    /bin/kill "$PORT_PID" 2>/dev/null || true
+fi
 /usr/bin/pkill -x "Planner" 2>/dev/null || true
 mkdir -p "$HOME/Applications"
 rm -rf "$HOME/Applications/$APP_NAME.app"

@@ -32,9 +32,9 @@ def source_tools(app) -> list:
     def list_dir(category, path="", depth=1):
         return sources.list_dir(cfg, cat(category), path, depth=depth)
 
-    def read_file(category, path, offset=0, max_chars=3500):
+    def read_file(category, path, offset=0, max_chars=3400):
         return sources.read_file(cfg, cat(category), path, calendar=app.cal,
-                                 max_chars=max(500, min(int(max_chars), 5000)), offset=int(offset or 0))
+                                 max_chars=max(500, min(int(max_chars or 3400), 3400)), offset=int(offset or 0))
 
     def search(category, query, glob=""):
         return sources.search(cfg, cat(category), query, calendar=app.cal, glob=glob)
@@ -42,7 +42,7 @@ def source_tools(app) -> list:
     return [
         Tool("list_dir", 'list_dir(category, path="", depth=1)',
              "list a folder of a category (depth 1–4). Paths are relative to the category root.", list_dir),
-        Tool("read_file", 'read_file(category, path, offset=0, max_chars=9000)',
+        Tool("read_file", 'read_file(category, path, offset=0, max_chars=3400)',
              "read a file's text (code, markdown, PDF, PPTX, DOCX, notebooks). Use offset to page.", read_file),
         Tool("search", 'search(category, query, glob="")',
              "case-insensitive search in file names and contents (PDF text included); "

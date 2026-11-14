@@ -43,6 +43,8 @@ CREATE TABLE IF NOT EXISTS subtasks (
     idx INTEGER NOT NULL,
     title TEXT NOT NULL,
     minutes INTEGER NOT NULL,
+    raw_minutes INTEGER DEFAULT 0,
+    applied_mult REAL DEFAULT 1.0,
     notes TEXT DEFAULT '',
     status TEXT DEFAULT 'todo',          -- todo|done
     actual_minutes INTEGER,
@@ -164,6 +166,11 @@ class DB:
             self.conn.execute("PRAGMA journal_mode=WAL")
             self.conn.execute("PRAGMA foreign_keys=ON")
             self.conn.executescript(SCHEMA)
+            cols = {r[1] for r in self.conn.execute("PRAGMA table_info(subtasks)").fetchall()}
+            if "raw_minutes" not in cols:
+                self.conn.execute("ALTER TABLE subtasks ADD COLUMN raw_minutes INTEGER DEFAULT 0")
+            if "applied_mult" not in cols:
+                self.conn.execute("ALTER TABLE subtasks ADD COLUMN applied_mult REAL DEFAULT 1.0")
 
     def close(self):
         with self.lock:

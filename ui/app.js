@@ -1,4 +1,14 @@
 // Planner Web Application Logic
+function localNowIso(d = new Date()) {
+  const pad = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
+}
+
+function toTitleCase(str) {
+  const s = String(str || '');
+  return s ? s.charAt(0).toUpperCase() + s.slice(1).toLowerCase() : '';
+}
+
 let S = {
   tasks: [],
   habits: [],
@@ -13,11 +23,12 @@ let S = {
   llm_budget: {},
   calendar_status: 'unknown',
   calendar_error: '',
-  now: new Date().toISOString(),
+  now: localNowIso(),
   activeTab: 'schedule',
   activeTaskId: null,
   taskFilter: 'all',
   currentMonday: getMonday(new Date()),
+  _blockIndex: { byId: new Map(), byEventId: new Map() },
 };
 
 function escapeHtml(str) {
@@ -153,16 +164,50 @@ function initTabs() {
       if (view) view.classList.add('active');
       S.activeTab = target;
       if (target === 'schedule') renderScheduleGrid();
+      else if (target === 'memory') renderMemoryView();
     });
   });
 }
 
 // --- API & State ---
-async function loadState() {
+let _loadStateTimer = null;
+let _stateSeq = 0;
+
+function _rebuildBlockIndex(tasks) {
+  const byId = new Map();
+  const byEventId = new Map();
+  (tasks || []).forEach(t => {
+    (t.blocks || []).forEach(b => {
+      byId.set(b.id, { block: b, task: t });
+      if (b.event_id) byEventId.set(b.event_id, { block: b, task: t });
+    });
+  });
+  S._blockIndex = { byId, byEventId };
+}
+
+function loadState(immediate = false) {
+  if (_loadStateTimer) {
+    clearTimeout(_loadStateTimer);
+    _loadStateTimer = null;
+  }
+  if (!immediate) {
+    return new Promise((resolve) => {
+      _loadStateTimer = setTimeout(() => {
+        _loadStateTimer = null;
+        _fetchStateNow().then(resolve);
+      }, 120);
+    });
+  }
+  return _fetchStateNow();
+}
+
+async function _fetchStateNow() {
+  const seq = ++_stateSeq;
   try {
     const res = await fetch('/api/state');
     if (!res.ok) return;
     const data = await res.json();
+    if (seq !== _stateSeq) return;
     if (!data.calendars_list || data.calendars_list.length === 0) {
       try {
         const calRes = await fetch('/api/calendar/status');
@@ -174,7 +219,9 @@ async function loadState() {
         }
       } catch (_) {}
     }
+    if (seq !== _stateSeq) return;
     S = { ...S, ...data };
+    _rebuildBlockIndex(S.tasks);
     renderAll();
   } catch (err) {
     console.error('Failed to load state', err);
@@ -182,15 +229,24 @@ async function loadState() {
 }
 
 function renderAll() {
-  updateStatusPills();
-  renderCategories();
-  renderTasksList();
-  renderHabitsList();
-  renderHabitLogs();
-  renderProposalsList();
-  renderMemoryView();
-  renderScheduleGrid();
-  if (S.activeTaskId) renderTaskDrawer(S.activeTaskId);
+  const renderers = [
+    ['updateStatusPills', updateStatusPills],
+    ['renderCategories', renderCategories],
+    ['renderTasksList', renderTasksList],
+    ['renderHabitsList', renderHabitsList],
+    ['renderHabitLogs', renderHabitLogs],
+    ['renderProposalsList', renderProposalsList],
+    ['renderScheduleGrid', renderScheduleGrid],
+  ];
+  if (S.activeTab === 'memory') {
+    renderers.push(['renderMemoryView', renderMemoryView]);
+  }
+  if (S.activeTaskId) {
+    renderers.push(['renderTaskDrawer', () => renderTaskDrawer(S.activeTaskId)]);
+  }
+  for (const [name, fn] of renderers) {
+    try { fn(); } catch (err) { console.error(`Renderer error in ${name}:`, err); }
+  }
 }
 
 function updateStatusPills() {
@@ -199,13 +255,16 @@ function updateStatusPills() {
   const banner = document.getElementById('perm-banner');
   if (S.calendar_status === 'fullAccess') {
     calPill.classList.remove('warning');
-    calPill.querySelector('.status-label').textContent = 'Calendar: Connected';
+    calPill.querySelector('.status-label').textContent = S.calendar_error ? 'Calendar: Error' : 'Calendar: Connected';
     if (banner) banner.style.display = 'none';
   } else {
     calPill.classList.add('warning');
     calPill.querySelector('.status-label').textContent = `Calendar: ${S.calendar_status}`;
     if (banner) banner.style.display = 'flex';
   }
+  calPill.title = S.calendar_error
+    ? `Calendar warning: ${S.calendar_error}`
+    : 'Apple Calendar Connection — click to configure calendars & folders';
 
   // AI budget
   const b = S.llm_budget || {};
@@ -248,7 +307,7 @@ function formatCategoryLabel(catId) {
   const found = (S.categories || []).find(c => c.id === catId);
   if (found && found.label) return found.label;
   if (catId === 'thesis') return 'Thesis';
-  return String(catId).replace(/^[^:]+:/, '').title();
+  return toTitleCase(String(catId).replace(/^[^:]+:/, ''));
 }
 
 function renderCategories() {
@@ -328,6 +387,18 @@ function renderSourcesWidgetBar() {
 // --- SSE Real-time Feed ---
 function connectSSE() {
   const es = new EventSource('/api/stream');
+  es.onopen = () => {
+    const dot = document.querySelector('#live-status .pulse-dot');
+    if (dot) dot.style.opacity = '1';
+  };
+  es.onerror = () => {
+    const dot = document.querySelector('#live-status .pulse-dot');
+    if (dot) dot.style.opacity = '0.35';
+    const ts = document.getElementById('trace-status');
+    if (ts && ts.textContent === 'Agent active...') {
+      ts.textContent = 'Connection lost — retrying...';
+    }
+  };
   es.onmessage = e => {
     try {
       const msg = JSON.parse(e.data);
@@ -712,7 +783,7 @@ function initRealtimeClock() {
 
   const tick = () => {
     const now = new Date();
-    S.now = now.toISOString();
+    S.now = localNowIso(now);
 
     // 1. Update header real-time clock pill
     const clockLbl = document.getElementById('live-clock-label');
@@ -820,31 +891,25 @@ function extractEventRichInfo(item, isBlock = false) {
   });
 
   // Verify blockId against live S.tasks and fall back to event_id or timestamp match if needed
-  let verifiedBlock = null;
-  (S.tasks || []).forEach(t => {
-    (t.blocks || []).forEach(b => {
-      if (blockId && b.id === blockId) {
-        verifiedBlock = b;
-        taskId = t.id;
-      }
-    });
-  });
-  if (!verifiedBlock) {
+  const idx = S._blockIndex || { byId: new Map(), byEventId: new Map() };
+  let verifiedBlock = blockId ? (idx.byId.get(blockId) || {}).block || null : null;
+  if (verifiedBlock) {
+    taskId = verifiedBlock.task_id;
+  } else if (item.id && idx.byEventId.has(item.id)) {
+    const hit = idx.byEventId.get(item.id);
+    verifiedBlock = hit.block;
+    blockId = hit.block.id;
+    taskId = hit.task.id;
+  } else if (taskId) {
     const itemStart16 = (item.start || '').slice(0, 16);
-    (S.tasks || []).forEach(t => {
-      if (verifiedBlock) return;
-      (t.blocks || []).forEach(b => {
-        if (verifiedBlock) return;
-        if (item.id && b.event_id && b.event_id === item.id) {
-          verifiedBlock = b;
-          blockId = b.id;
-          taskId = t.id;
-        } else if (taskId && t.id === taskId && itemStart16 && (b.start || '').slice(0, 16) === itemStart16) {
-          verifiedBlock = b;
-          blockId = b.id;
-        }
-      });
-    });
+    const tObj = (S.tasks || []).find(t => t.id === taskId);
+    if (tObj && itemStart16) {
+      const mBlock = (tObj.blocks || []).find(b => (b.start || '').slice(0, 16) === itemStart16);
+      if (mBlock) {
+        verifiedBlock = mBlock;
+        blockId = mBlock.id;
+      }
+    }
   }
 
   const linkedTask = taskId ? (S.tasks || []).find(t => t.id === taskId) : null;
@@ -1225,14 +1290,11 @@ function initTasksView() {
   document.getElementById('drawer-btn-schedule').addEventListener('click', async () => {
     if (!S.activeTaskId) return;
     try {
-      const res = await fetch(`/api/tasks/${S.activeTaskId}/schedule`, { method: 'POST' });
-      const data = await res.json();
-      if (data.ok) {
-        showToast('Task placed into calendar!', 'success');
-        loadState();
-      }
+      await api(`/api/tasks/${S.activeTaskId}/schedule`, { method: 'POST' });
+      showToast('Task placed into calendar!', 'success');
+      loadState();
     } catch (err) {
-      showToast('Error scheduling task: ' + err, 'error');
+      showToast('Error scheduling task: ' + err.message, 'error');
     }
   });
 
@@ -1247,28 +1309,24 @@ function initTasksView() {
       S.activeTaskId = null;
       loadState();
     } catch (err) {
-      showToast('Error deleting task: ' + err, 'error');
+      showToast('Error deleting task: ' + err.message, 'error');
     }
   });
 
   document.getElementById('btn-save-feedback').addEventListener('click', async () => {
     if (!S.activeTaskId) return;
-    const mins = parseInt(document.getElementById('feedback-minutes').value);
+    const mins = parseInt(document.getElementById('feedback-minutes').value, 10);
     const note = document.getElementById('feedback-note').value;
-    if (!mins) return showToast('Enter actual minutes taken', 'warning');
+    if (!mins || mins <= 0) return showToast('Enter positive actual minutes taken', 'warning');
     try {
-      const res = await fetch(`/api/tasks/${S.activeTaskId}/feedback`, {
+      await api(`/api/tasks/${S.activeTaskId}/feedback`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ actual_minutes: mins, note })
+        body: { actual_minutes: mins, note }
       });
-      const data = await res.json();
-      if (data.ok) {
-        showToast('Recalibration saved!', 'success');
-        loadState();
-      }
+      showToast('Recalibration saved!', 'success');
+      loadState();
     } catch (err) {
-      showToast('Error saving feedback: ' + err, 'error');
+      showToast('Error saving feedback: ' + err.message, 'error');
     }
   });
 
@@ -1315,18 +1373,15 @@ async function startTaskPlanning(text, category, targetTaskId = null) {
   traceStatus.textContent = 'Agent active...';
 
   try {
-    const res = await fetch('/api/tasks', {
+    await api('/api/tasks', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ input_text: text, category, task_id: targetTaskId })
+      body: { input_text: text, category, task_id: targetTaskId }
     });
-    const data = await res.json();
-    if (data.ok) {
-      if (input && !targetTaskId) input.value = '';
-      showToast(targetTaskId ? 'Agent is updating task schedule...' : 'Agent is processing your request...', 'info');
-    }
+    if (input && !targetTaskId) input.value = '';
+    showToast(targetTaskId ? 'Agent is updating task schedule...' : 'Agent is processing your request...', 'info');
   } catch (err) {
-    showToast('Failed to start agent: ' + err, 'error');
+    traceStatus.textContent = 'Error';
+    showToast('Failed to start agent: ' + err.message, 'error');
   } finally {
     if (btnPlan) {
       btnPlan.disabled = false;
@@ -1351,9 +1406,12 @@ function appendTraceStep(step) {
     el.textContent = `↳ ${step.tool} [${step.ok ? 'OK' : 'Error'}]: ${step.preview}`;
   } else if (step.type === 'final') {
     el.textContent = `✓ Plan ready: ${step.thought}`;
-    document.getElementById('trace-status').textContent = 'Complete';
+    const ts = document.getElementById('trace-status');
+    if (ts) ts.textContent = 'Complete';
   } else if (step.type === 'error') {
     el.textContent = `Error: ${step.text}`;
+    const ts = document.getElementById('trace-status');
+    if (ts) ts.textContent = 'Stopped (fallback)';
   }
   traceSteps.appendChild(el);
   traceSteps.scrollTop = traceSteps.scrollHeight;
@@ -1385,7 +1443,7 @@ function renderTasksList() {
       <div class="task-card-top">
         <span class="task-card-title">${escapeHtml(t.title || t.input_text)}</span>
         <div style="display:flex;gap:4px;align-items:center">
-          <span class="pill pill-${t.status === 'scheduled' ? (isThesis ? 'thesis' : 'course') : 'cx'}">${t.status}</span>
+          <span class="pill pill-${t.status === 'scheduled' ? (isThesis ? 'thesis' : 'course') : 'cx'}">${escapeHtml(t.status)}</span>
           <button class="btn btn-sm btn-icon btn-card-rename" title="Rename Task">✎</button>
           <button class="btn btn-sm btn-icon btn-card-del" title="Delete Task">✕</button>
         </div>
@@ -1478,10 +1536,10 @@ function renderTaskDrawer(taskId) {
   // Badges
   const badges = document.getElementById('drawer-badges');
   badges.innerHTML = `
-    <span class="pill pill-cx">Complexity ${t.complexity || 'M'}</span>
+    <span class="pill pill-cx">Complexity ${escapeHtml(t.complexity || 'M')}</span>
     <span class="pill pill-cx">Estimate ~${t.estimate_minutes || 60} min</span>
     <span class="pill pill-p1">P${t.priority || 2}</span>
-    ${t.deadline ? `<span class="pill pill-deadline" id="drawer-pill-deadline" style="cursor:pointer" title="Click to edit deadline">Deadline: ${t.deadline.replace('T', ' ')} (${t.deadline_source || 'inferred'})</span>` : ''}
+    ${t.deadline ? `<span class="pill pill-deadline" id="drawer-pill-deadline" style="cursor:pointer" title="Click to edit deadline">Deadline: ${escapeHtml(t.deadline.replace('T', ' '))} (${escapeHtml(t.deadline_source || 'inferred')})</span>` : ''}
   `;
   const drawerDlPill = document.getElementById('drawer-pill-deadline');
   if (drawerDlPill) {
@@ -1499,7 +1557,7 @@ function renderTaskDrawer(taskId) {
     files.forEach(f => {
       const chip = document.createElement('div');
       chip.className = 'file-chip';
-      chip.innerHTML = `<strong>${f.path}</strong><div class="file-why">${f.why}</div>`;
+      chip.innerHTML = `<strong>${escapeHtml(f.path)}</strong><div class="file-why">${escapeHtml(f.why)}</div>`;
       filesContainer.appendChild(chip);
     });
   }
@@ -1530,10 +1588,13 @@ function renderTaskDrawer(taskId) {
         plannedMinutes: st.actual_minutes || st.minutes || 30,
         showDate: false,
         showNote: false,
+        allowSkip: !isDone,
         onSave: async ({ minutes }) => {
+          const payload = { done: true };
+          if (minutes) payload.actual_minutes = minutes;
           await api(`/api/tasks/${t.id}/subtasks/${st.id}/done`, {
             method: 'POST',
-            body: { actual_minutes: minutes, done: true }
+            body: payload
           });
           loadState();
         },
@@ -1555,12 +1616,17 @@ function renderTaskDrawer(taskId) {
       if (chk.checked) {
         promptSubtaskMinutes(() => { chk.checked = false; });
       } else {
-        await api(`/api/tasks/${t.id}/subtasks/${st.id}/done`, {
-          method: 'POST',
-          body: { done: false }
-        });
-        showToast(`Reopened subtask '${st.title}' and cleared its calibration entry`, 'info');
-        loadState();
+        try {
+          await api(`/api/tasks/${t.id}/subtasks/${st.id}/done`, {
+            method: 'POST',
+            body: { done: false }
+          });
+          showToast(`Reopened subtask '${st.title}' and cleared its calibration entry`, 'info');
+          loadState();
+        } catch (err) {
+          chk.checked = true;
+          showToast('Could not reopen subtask: ' + err.message, 'error');
+        }
       }
     });
     subsContainer.appendChild(row);
@@ -1719,18 +1785,12 @@ function openRescheduleDialog(task, block) {
 
   $('resched-next-free').onclick = () => {
     const sel = selection(); if (!sel) return;
-    const DAY_START = 8, DAY_END = 20;
-    let cand = new Date(sel.start.getTime() + 15 * 60000);
-    for (let guard = 0; guard < 14 * 24 * 4; guard++) {
-      const startMin = cand.getHours() * 60 + cand.getMinutes();
-      const end = new Date(cand.getTime() + sel.mins * 60000);
-      const endMin = startMin + sel.mins;
-      if (startMin < DAY_START * 60) { cand.setHours(DAY_START, 0, 0, 0); continue; }
-      if (endMin > DAY_END * 60) { cand.setDate(cand.getDate() + 1); cand.setHours(DAY_START, 0, 0, 0); continue; }
-      if (cand > new Date() && findConflicts(cand, end, block).length === 0) { setStart(cand); return; }
-      cand = new Date(cand.getTime() + 15 * 60000);
+    const cand = findNextFreeSlot(sel.start, sel.mins, block);
+    if (cand) {
+      setStart(cand);
+    } else {
+      showToast('No free slot found in the next 2 weeks', 'warning');
     }
-    showToast('No free slot found in the next 2 weeks', 'warning');
   };
 
   [dateEl, startEl, minEl].forEach(el => { el.oninput = refresh; el.onchange = refresh; });
@@ -1920,6 +1980,48 @@ function openDeadlineDialog(task) {
   setTimeout(() => dateEl.focus(), 40);
 }
 
+function findNextFreeSlot(fromStart, durationMins, excludeBlock) {
+  const work = (S.config && S.config.work) || {};
+  const parseHm = (str, defH, defM) => {
+    const parts = String(str || '').split(':');
+    const h = parseInt(parts[0], 10);
+    const m = parseInt(parts[1] || '0', 10);
+    return (isNaN(h) ? defH : h) * 60 + (isNaN(m) ? defM : m);
+  };
+  const startBound = parseHm(work.day_start, 9, 0);
+  const endBound = parseHm(work.day_end, 19, 0);
+  const workDays = Array.isArray(work.days) ? work.days : [0, 1, 2, 3, 4]; // Mon=0..Sun=6
+  const includeWeekends = work.weekend_if_needed !== false;
+
+  let cand = new Date(fromStart.getTime() + 15 * 60000);
+  const now = new Date();
+  for (let guard = 0; guard < 14 * 24 * 4; guard++) {
+    const pyWeekday = (cand.getDay() + 6) % 7;
+    if (!includeWeekends && !workDays.includes(pyWeekday)) {
+      cand.setDate(cand.getDate() + 1);
+      cand.setHours(Math.floor(startBound / 60), startBound % 60, 0, 0);
+      continue;
+    }
+    const startMin = cand.getHours() * 60 + cand.getMinutes();
+    const endMin = startMin + durationMins;
+    if (startMin < startBound) {
+      cand.setHours(Math.floor(startBound / 60), startBound % 60, 0, 0);
+      continue;
+    }
+    if (endMin > endBound) {
+      cand.setDate(cand.getDate() + 1);
+      cand.setHours(Math.floor(startBound / 60), startBound % 60, 0, 0);
+      continue;
+    }
+    const end = new Date(cand.getTime() + durationMins * 60000);
+    if (cand > now && findConflicts(cand, end, excludeBlock).length === 0) {
+      return cand;
+    }
+    cand = new Date(cand.getTime() + 15 * 60000);
+  }
+  return null;
+}
+
 // --- Structured Completion / Check-in Dialog (Duration + Date boxes & Quick Chips) ---
 function openCheckinDialog(opts) {
   const modal = document.getElementById('modal-checkin');
@@ -1927,6 +2029,7 @@ function openCheckinDialog(opts) {
   const $ = id => document.getElementById(id);
   const dateEl = $('ci-date'), minEl = $('ci-minutes'), noteEl = $('ci-note');
   const dateGroup = $('ci-date-group'), noteGroup = $('ci-note-group');
+  const skipBtn = $('ci-skip'), saveBtn = $('ci-save');
   const planned = Math.max(5, parseInt(opts.plannedMinutes, 10) || 30);
 
   $('ci-title').textContent = opts.title || 'Log Completion';
@@ -1936,9 +2039,12 @@ function openCheckinDialog(opts) {
 
   dateGroup.style.display = opts.showDate ? 'block' : 'none';
   noteGroup.style.display = opts.showNote !== false ? 'block' : 'none';
-  dateEl.value = opts.date || fmtDate(new Date());
+  if (skipBtn) skipBtn.style.display = opts.allowSkip ? 'inline-flex' : 'none';
+  dateEl.value = opts.date || opts.defaultDate || fmtDate(new Date());
   minEl.value = planned;
   noteEl.value = '';
+  saveBtn.disabled = false;
+  if (skipBtn) skipBtn.disabled = false;
 
   const refresh = () => {
     const mins = Math.max(1, parseInt(minEl.value, 10) || planned);
@@ -1964,26 +2070,42 @@ function openCheckinDialog(opts) {
   const close = (cancelled = false) => {
     modal.style.display = 'none';
     ['ci-close', 'ci-cancel', 'ci-save'].forEach(id => { $(id).onclick = null; });
+    if (skipBtn) skipBtn.onclick = null;
     modal.onkeydown = null;
     if (cancelled && !finished && typeof opts.onCancel === 'function') {
       opts.onCancel();
     }
   };
 
-  $('ci-close').onclick = () => close(true);
-  $('ci-cancel').onclick = () => close(true);
-  $('ci-save').onclick = async () => {
-    const mins = Math.max(1, parseInt(minEl.value, 10) || planned);
+  const submitWith = async (minutesOrNull) => {
     const dateStr = dateEl.value || fmtDate(new Date());
     const note = noteEl.value.trim();
-    finished = true;
-    close(false);
-    if (typeof opts.onSave === 'function') {
-      await opts.onSave({ minutes: mins, date: dateStr, note });
+    saveBtn.disabled = true;
+    if (skipBtn) skipBtn.disabled = true;
+    try {
+      if (typeof opts.onSave === 'function') {
+        await opts.onSave({ minutes: minutesOrNull, date: dateStr, note });
+      }
+      finished = true;
+      close(false);
+    } catch (err) {
+      saveBtn.disabled = false;
+      if (skipBtn) skipBtn.disabled = false;
+      showToast('Failed to save: ' + err.message, 'error');
     }
   };
+
+  $('ci-close').onclick = () => close(true);
+  $('ci-cancel').onclick = () => close(true);
+  if (skipBtn) {
+    skipBtn.onclick = () => submitWith(null);
+  }
+  saveBtn.onclick = () => {
+    const mins = Math.max(1, parseInt(minEl.value, 10) || planned);
+    submitWith(mins);
+  };
   modal.onkeydown = e => {
-    if (e.key === 'Enter' && e.target.tagName !== 'BUTTON') { e.preventDefault(); $('ci-save').click(); }
+    if (e.key === 'Enter' && e.target.tagName !== 'BUTTON') { e.preventDefault(); saveBtn.click(); }
     if (e.key === 'Escape') close(true);
   };
 
@@ -2027,14 +2149,11 @@ function initHabitsView() {
   document.getElementById('btn-resync-habits').addEventListener('click', async () => {
     try {
       showToast('Syncing habits with Apple Calendar...', 'info');
-      const res = await fetch('/api/habits/resync', { method: 'POST' });
-      const data = await res.json();
-      if (data.ok) {
-        showToast(`Habits resynced: ${data.resync.recreated} recreated, ${data.resync.imported} imported`, 'success');
-        loadState();
-      }
+      const data = await api('/api/habits/resync', { method: 'POST', body: {} });
+      showToast(`Habits resynced: ${data.resync.recreated} recreated, ${data.resync.imported} imported`, 'success');
+      loadState();
     } catch (err) {
-      showToast('Resync failed: ' + err, 'error');
+      showToast('Resync failed: ' + err.message, 'error');
     }
   });
 
@@ -2142,42 +2261,39 @@ async function sendHabitChat(text) {
   chatInput.placeholder = 'Agent is thinking...';
 
   try {
-    const res = await fetch('/api/habits/chat', {
+    const data = await api('/api/habits/chat', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ message: text })
+      body: { message: text }
     });
-    const data = await res.json();
 
-    // Remove thinking bubble
     if (thinkingBubble.parentNode) {
       thinkingBubble.parentNode.removeChild(thinkingBubble);
     }
 
-    if (!res.ok || data.error) {
-      const errBubble = document.createElement('div');
-      errBubble.className = 'chat-bubble chat-agent';
-      errBubble.style.borderColor = 'var(--danger)';
-      errBubble.innerHTML = `<strong>Error:</strong> ${escapeHtml(data.error || 'Failed to get agent response')}`;
-      container.appendChild(errBubble);
-      showToast(data.error || 'Agent call failed', 'error');
-    } else {
-      const agentBubble = document.createElement('div');
-      agentBubble.className = 'chat-bubble chat-agent';
-      let html = escapeHtml(data.reply || '').replace(/\n/g, '<br>');
-      if (data.actions_taken && data.actions_taken.length > 0) {
-        html += '<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:6px">' +
-          data.actions_taken.map(a => `<span class="chat-action-badge">${escapeHtml(a)}</span>`).join('') +
-          '</div>';
-      }
-      agentBubble.innerHTML = html;
-      container.appendChild(agentBubble);
-      // Long answers: start reading from their top instead of jumping to the end
-      if (agentBubble.offsetHeight > container.clientHeight * 0.6) {
-        container.scrollTop = agentBubble.offsetTop - container.offsetTop - 8;
-      }
-      loadState();
+    const agentBubble = document.createElement('div');
+    agentBubble.className = 'chat-bubble chat-agent';
+    let html = escapeHtml(data.reply || '').replace(/\n/g, '<br>');
+    if (data.actions_taken && data.actions_taken.length > 0) {
+      html += '<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:6px">' +
+        data.actions_taken.map(a => `<span class="chat-action-badge">${escapeHtml(a)}</span>`).join('') +
+        '</div>';
     }
+    agentBubble.innerHTML = html;
+    container.appendChild(agentBubble);
+    if (agentBubble.offsetHeight > container.clientHeight * 0.6) {
+      container.scrollTop = agentBubble.offsetTop - container.offsetTop - 8;
+    }
+    loadState();
+  } catch (err) {
+    if (thinkingBubble.parentNode) {
+      thinkingBubble.parentNode.removeChild(thinkingBubble);
+    }
+    const errBubble = document.createElement('div');
+    errBubble.className = 'chat-bubble chat-agent';
+    errBubble.style.borderColor = 'var(--danger)';
+    errBubble.innerHTML = `<strong>Error:</strong> ${escapeHtml(err.message || 'Failed to get agent response')}`;
+    container.appendChild(errBubble);
+    showToast(err.message || 'Agent call failed', 'error');
   } catch (err) {
     if (thinkingBubble.parentNode) {
       thinkingBubble.parentNode.removeChild(thinkingBubble);
@@ -2295,7 +2411,7 @@ function renderHabitLogs() {
     el.style.fontSize = '12px';
     el.style.padding = '4px 0';
     el.style.borderBottom = '1px solid var(--border)';
-    el.innerHTML = `<strong>${escapeHtml(l.date)}</strong>: ${escapeHtml(h.name)} — <span style="color:var(--accent)">${l.actual_minutes || l.planned_minutes}m</span> (${l.status})`;
+    el.innerHTML = `<strong>${escapeHtml(l.date)}</strong>: ${escapeHtml(h.name)} — <span style="color:var(--accent)">${l.actual_minutes || l.planned_minutes}m</span> (${escapeHtml(l.status)})`;
     container.appendChild(el);
   });
 }
@@ -2316,11 +2432,15 @@ function renderProposalsList() {
   proposals.forEach(p => {
     const item = document.createElement('div');
     item.className = 'proposal-item';
+    const actText = (p.actions || []).map(a => {
+      const target = a.block_id ? `block #${a.block_id}` : `task #${a.task_id || '?'}`;
+      return `${escapeHtml(a.type)} -> ${escapeHtml(target)}${a.new_start ? ` to ${escapeHtml(a.new_start)}` : ''}`;
+    }).join('; ');
     item.innerHTML = `
       <div class="proposal-info">
         <h3>${escapeHtml(p.title)}</h3>
-        <p>${p.rationale}</p>
-        <div style="font-size:11px;color:var(--text-dim);margin-top:6px">${p.actions.map(a => `${a.type} -> block #${a.block_id} to ${a.new_start || ''}`).join('; ')}</div>
+        <p>${escapeHtml(p.rationale)}</p>
+        <div style="font-size:11px;color:var(--text-dim);margin-top:6px">${actText}</div>
       </div>
       <div style="display:flex;gap:8px">
         <button class="btn btn-sm btn-primary btn-apply">Approve & Apply</button>
@@ -2443,13 +2563,15 @@ async function renderMemoryView() {
     tbody.innerHTML = '';
     (cal.recent_samples || []).forEach(s => {
       const tr = document.createElement('tr');
-      const ratio = (s.actual / s.estimated).toFixed(2);
+      const est = Number(s.estimated) || 0;
+      const ratioVal = est > 0 ? (s.actual / est) : 1.0;
+      const ratio = ratioVal.toFixed(2);
       tr.innerHTML = `
         <td>${escapeHtml(s.label)}</td>
         <td>${escapeHtml(s.scope)}</td>
-        <td>${s.estimated}m</td>
+        <td>${est}m</td>
         <td>${s.actual}m</td>
-        <td style="font-weight:600;color:${ratio > 1 ? 'var(--danger-text)' : 'var(--success-text)'}">${ratio}×</td>
+        <td style="font-weight:600;color:${ratioVal > 1 ? 'var(--danger-text)' : 'var(--success-text)'}">${ratio}×</td>
         <td style="text-align:right;white-space:nowrap">
           <button type="button" class="btn btn-sm btn-icon btn-edit-sample" title="Edit actual duration">✎</button>
           <button type="button" class="btn btn-sm btn-icon btn-del-sample" title="Delete calibration sample">✕</button>
@@ -2478,6 +2600,8 @@ async function renderMemoryView() {
         });
       });
       tr.querySelector('.btn-del-sample').addEventListener('click', async () => {
+        const ok = await uiConfirm(`Delete calibration sample "${s.label}"?`, 'Delete Sample');
+        if (!ok) return;
         try {
           await api(`/api/samples/${s.id}/delete`, { method: 'POST', body: {} });
           tr.remove();
@@ -2509,6 +2633,8 @@ async function renderMemoryView() {
     `;
     item.querySelector('.btn-edit-belief').addEventListener('click', () => openBeliefDialog(b));
     item.querySelector('.btn-del-belief').addEventListener('click', async () => {
+      const ok = await uiConfirm(`Delete agent belief "${b.text}"?`, 'Delete Belief');
+      if (!ok) return;
       try {
         await api(`/api/beliefs/${b.id}`, { method: 'DELETE' });
         item.remove();
@@ -2521,6 +2647,95 @@ async function renderMemoryView() {
     bList.appendChild(item);
   });
 }
+
+const PROVIDER_METADATA = {
+  gemini: {
+    name: 'Google AI Studio (Gemini)',
+    shortName: 'Google AI Studio',
+    url: 'https://generativelanguage.googleapis.com/v1beta/openai/',
+    defaultModel: 'gemini-3.5-flash',
+    chips: [
+      { id: 'gemini-3.5-flash', label: 'gemini-3.5-flash (Fast & Stable)' },
+      { id: 'gemini-3.8-flash', label: 'gemini-3.8-flash' },
+      { id: 'gemini-3.5-flash-lite', label: 'gemini-3.5-flash-lite' },
+      { id: 'gemini-2.5-flash', label: 'gemini-2.5-flash' }
+    ],
+    keyPlaceholder: 'Enter Google AI Studio key (starts with AIzaSy... or AQ...)',
+    keyLink: 'https://aistudio.google.com/app/apikey',
+    keyLinkLabel: '→ Get a free Gemini API key from Google AI Studio (1,500 req/day free)',
+    helpText: 'Google Gemini via Google AI Studio. Generous 1,500 requests/day free tier.'
+  },
+  openrouter: {
+    name: 'OpenRouter',
+    shortName: 'OpenRouter',
+    url: 'https://openrouter.ai/api/v1',
+    defaultModel: 'openrouter/free',
+    chips: [
+      { id: 'openrouter/free', label: 'openrouter/free (Auto-routed Free)' },
+      { id: 'google/gemini-2.5-flash', label: 'gemini-2.5-flash' },
+      { id: 'meta-llama/llama-3.3-70b-instruct:free', label: 'llama-3.3-70b:free' },
+      { id: 'anthropic/claude-3.5-haiku', label: 'claude-3.5-haiku' }
+    ],
+    keyPlaceholder: 'Enter OpenRouter API key (starts with sk-or-v1-...)',
+    keyLink: 'https://openrouter.ai/keys',
+    keyLinkLabel: '→ Get an OpenRouter API key at openrouter.ai/keys (50 req/day free tier)',
+    helpText: 'OpenRouter multi-model gateway with access to open and proprietary models.'
+  },
+  openai: {
+    name: 'OpenAI',
+    shortName: 'OpenAI',
+    url: 'https://api.openai.com/v1',
+    defaultModel: 'gpt-4o-mini',
+    chips: [
+      { id: 'gpt-4o-mini', label: 'gpt-4o-mini (Recommended)' },
+      { id: 'gpt-4o', label: 'gpt-4o' }
+    ],
+    keyPlaceholder: 'Enter OpenAI API key (starts with sk-...)',
+    keyLink: 'https://platform.openai.com/api-keys',
+    keyLinkLabel: '→ Get an OpenAI API key at platform.openai.com/api-keys',
+    helpText: 'OpenAI official API endpoint.'
+  },
+  groq: {
+    name: 'Groq',
+    shortName: 'Groq',
+    url: 'https://api.groq.com/openai/v1',
+    defaultModel: 'llama-3.3-70b-versatile',
+    chips: [
+      { id: 'llama-3.3-70b-versatile', label: 'llama-3.3-70b-versatile' },
+      { id: 'llama-3.1-8b-instant', label: 'llama-3.1-8b-instant' }
+    ],
+    keyPlaceholder: 'Enter Groq API key (starts with gsk_...)',
+    keyLink: 'https://console.groq.com/keys',
+    keyLinkLabel: '→ Get a free Groq API key at console.groq.com/keys',
+    helpText: 'Groq LPUs for ultra-fast agent planning.'
+  },
+  ollama: {
+    name: 'Ollama / Local',
+    shortName: 'Ollama',
+    url: 'http://localhost:11434/v1',
+    defaultModel: 'llama3.2',
+    chips: [
+      { id: 'llama3.2', label: 'llama3.2' },
+      { id: 'mistral', label: 'mistral' },
+      { id: 'qwen2.5', label: 'qwen2.5' }
+    ],
+    keyPlaceholder: 'No API key needed for local Ollama server',
+    keyLink: '',
+    keyLinkLabel: 'Ensure Ollama is running locally: `ollama serve`',
+    helpText: 'Local private inference on macOS using Ollama.'
+  },
+  custom: {
+    name: 'Custom (OpenAI-compatible)',
+    shortName: 'Custom',
+    url: '',
+    defaultModel: '',
+    chips: [],
+    keyPlaceholder: 'Enter API key if required by your custom endpoint',
+    keyLink: '',
+    keyLinkLabel: 'Any OpenAI-compatible chat completions endpoint (vLLM, LM Studio, etc.)',
+    helpText: 'Custom endpoint and credentials.'
+  }
+};
 
 function initLLMSettings() {
   const pill = document.getElementById('ai-status');
@@ -2535,26 +2750,67 @@ function initLLMSettings() {
   const urlGroup = document.getElementById('m-llm-url-group');
   const helpText = document.getElementById('m-llm-model-help');
   const testRes = document.getElementById('m-llm-test-result');
+  const keyTitle = document.getElementById('m-llm-key-title');
+  const keyBadge = document.getElementById('m-llm-key-badge');
+  const keyHelpContainer = document.getElementById('m-llm-key-help-container');
+  const activeKeyStatus = document.getElementById('m-llm-active-key-status');
+  const chipsContainer = document.getElementById('m-llm-chips-container');
+  const toggleKeyVisBtn = document.getElementById('m-llm-toggle-key-vis');
+  const storedKeysList = document.getElementById('m-llm-stored-keys-list');
+  const toggleStoredPanel = document.getElementById('m-llm-toggle-stored-panel');
+  const storedPanelIcon = document.getElementById('m-llm-stored-panel-icon');
 
   if (!pill || !modal) return;
+
+  let keysStatus = {};
+  let currentConfig = {};
+  let isStoredPanelOpen = true;
+
+  if (toggleKeyVisBtn && inpKey) {
+    toggleKeyVisBtn.addEventListener('click', () => {
+      if (inpKey.type === 'password') {
+        inpKey.type = 'text';
+        toggleKeyVisBtn.textContent = '🙈';
+        toggleKeyVisBtn.title = 'Hide Key';
+      } else {
+        inpKey.type = 'password';
+        toggleKeyVisBtn.textContent = '👁';
+        toggleKeyVisBtn.title = 'Show Key';
+      }
+    });
+  }
+
+  if (toggleStoredPanel && storedKeysList) {
+    toggleStoredPanel.addEventListener('click', () => {
+      isStoredPanelOpen = !isStoredPanelOpen;
+      storedKeysList.style.display = isStoredPanelOpen ? 'flex' : 'none';
+      if (storedPanelIcon) storedPanelIcon.textContent = isStoredPanelOpen ? '▾' : '▸';
+    });
+  }
 
   async function openModal() {
     testRes.style.display = 'none';
     inpKey.value = '';
+    inpKey.type = 'password';
+    if (toggleKeyVisBtn) toggleKeyVisBtn.textContent = '👁';
+
     try {
-      const res = await fetch('/api/config/llm');
-      if (res.ok) {
-        const data = await res.json();
-        selProv.value = data.provider || 'gemini';
-        inpModel.value = data.model || 'gemini-3.5-flash';
-        inpUrl.value = data.base_url || '';
-        if (data.has_key) {
-          inpKey.placeholder = 'API Key is already configured (leave blank to keep)';
-        } else {
-          inpKey.placeholder = 'Enter API Key (starts with AIzaSy... for Gemini)';
-        }
-        updateFormVisibility();
+      const data = await api('/api/config/llm');
+      currentConfig = data;
+      // Merge server LLM_PRESETS as single source of truth for endpoint URLs & default models
+      if (data.presets && typeof data.presets === 'object') {
+        Object.entries(data.presets).forEach(([pKey, pVal]) => {
+          if (!PROVIDER_METADATA[pKey]) PROVIDER_METADATA[pKey] = { name: pKey, shortName: pKey, chips: [] };
+          if (pVal.base_url !== undefined) PROVIDER_METADATA[pKey].url = pVal.base_url;
+          if (pVal.model !== undefined) PROVIDER_METADATA[pKey].defaultModel = pVal.model;
+        });
       }
+      keysStatus = data.keys_status || {};
+      selProv.value = data.provider || 'gemini';
+      inpModel.value = data.model || (PROVIDER_METADATA[selProv.value] || {}).defaultModel || '';
+      inpUrl.value = data.base_url || '';
+      updateFormVisibility();
+      renderStoredKeysList();
     } catch (e) {
       console.error(e);
     }
@@ -2563,25 +2819,199 @@ function initLLMSettings() {
 
   function updateFormVisibility() {
     const prov = selProv.value;
-    if (prov === 'gemini') {
-      urlGroup.style.display = 'none';
-      helpText.innerHTML = 'Recommended: <code>gemini-3.5-flash</code> (fast & stable) or <code>gemini-3.8-flash</code> (1,500 req/day free)';
-      if (!inpModel.value || inpModel.value.includes('openrouter')) {
-        inpModel.value = 'gemini-3.5-flash';
-      }
-    } else if (prov === 'openrouter') {
-      urlGroup.style.display = 'none';
-      helpText.innerHTML = 'OpenRouter Free: <code>openrouter/free</code> (50 req/day free tier)';
-      if (!inpModel.value || inpModel.value.includes('gemini')) {
-        inpModel.value = 'openrouter/free';
-      }
-    } else {
+    const meta = PROVIDER_METADATA[prov] || PROVIDER_METADATA.custom;
+
+    // 1. Update Base URL
+    if (prov === 'custom' || prov === 'ollama') {
       urlGroup.style.display = 'block';
-      helpText.textContent = 'Custom OpenAI-compatible model and endpoint URL';
+      if (!inpUrl.value && meta.url) inpUrl.value = meta.url;
+    } else {
+      urlGroup.style.display = 'none';
+      if (meta.url) inpUrl.value = meta.url;
+    }
+
+    // 2. Update Model chips & help
+    if (helpText) {
+      helpText.textContent = meta.helpText || 'Configured model for agent multi-turn planning';
+    }
+    if (chipsContainer) {
+      chipsContainer.innerHTML = '';
+      (meta.chips || []).forEach(c => {
+        const chipBtn = document.createElement('button');
+        chipBtn.type = 'button';
+        chipBtn.className = `model-chip ${inpModel.value === c.id ? 'active' : ''}`;
+        chipBtn.textContent = c.label;
+        chipBtn.addEventListener('click', () => {
+          inpModel.value = c.id;
+          chipsContainer.querySelectorAll('.model-chip').forEach(b => b.classList.remove('active'));
+          chipBtn.classList.add('active');
+        });
+        chipsContainer.appendChild(chipBtn);
+      });
+    }
+
+    // 3. Update API Key Label, Badge, Placeholder, and Help Link
+    const hasKey = keysStatus[prov] && keysStatus[prov].has_key;
+    const maskedKey = (keysStatus[prov] && keysStatus[prov].masked) || '';
+
+    if (keyTitle) {
+      keyTitle.textContent = `${meta.shortName} API Key`;
+    }
+
+    if (keyBadge) {
+      if (hasKey) {
+        keyBadge.innerHTML = `<span class="badge-key-ok">✓ Saved: ${escapeHtml(maskedKey)}</span>`;
+      } else if (prov === 'ollama') {
+        keyBadge.innerHTML = `<span class="badge-key-ok">No Key Needed (Local)</span>`;
+      } else {
+        keyBadge.innerHTML = `<span class="badge-key-none">⚠️ Not configured</span>`;
+      }
+    }
+
+    if (activeKeyStatus) {
+      if (hasKey || prov === 'ollama') {
+        activeKeyStatus.className = 'pill pill-thesis';
+        activeKeyStatus.textContent = '✓ Ready';
+      } else {
+        activeKeyStatus.className = 'pill pill-deadline';
+        activeKeyStatus.textContent = '⚠️ Key Required';
+      }
+    }
+
+    if (hasKey) {
+      inpKey.placeholder = `Saved key: ${maskedKey} (leave blank to keep, or enter new key to replace)`;
+    } else {
+      inpKey.placeholder = meta.keyPlaceholder || 'Enter API Key';
+    }
+
+    if (keyHelpContainer) {
+      if (meta.keyLink) {
+        keyHelpContainer.innerHTML = `
+          <a href="${meta.keyLink}" target="_blank" rel="noopener" style="color:var(--accent);text-decoration:underline">
+            ${escapeHtml(meta.keyLinkLabel)}
+          </a>
+        `;
+      } else {
+        keyHelpContainer.innerHTML = `<span style="color:var(--text-muted)">${escapeHtml(meta.keyLinkLabel)}</span>`;
+      }
     }
   }
 
-  selProv.addEventListener('change', updateFormVisibility);
+  function renderStoredKeysList() {
+    if (!storedKeysList) return;
+    storedKeysList.innerHTML = '';
+
+    const providerKeys = ['gemini', 'openrouter', 'openai', 'groq', 'custom'];
+    providerKeys.forEach(p => {
+      const meta = PROVIDER_METADATA[p] || { name: p, shortName: p };
+      const row = document.createElement('div');
+      row.className = 'stored-key-row';
+
+      const isCurrentActive = selProv.value === p;
+      const statusInfo = keysStatus[p] || {};
+      const hasKey = statusInfo.has_key;
+      const masked = statusInfo.masked || '';
+
+      const left = document.createElement('div');
+      left.style.display = 'flex';
+      left.style.alignItems = 'center';
+      left.style.gap = '8px';
+      left.style.minWidth = '0';
+      left.innerHTML = `
+        <span style="font-weight:600;color:var(--text)">${escapeHtml(meta.shortName)}</span>
+        ${isCurrentActive ? '<span class="pill pill-cx" style="font-size:9px">Active</span>' : ''}
+        ${hasKey ? `<span class="badge-key-ok">✓ ${escapeHtml(masked)}</span>` : '<span class="badge-key-none">Not set</span>'}
+      `;
+
+      const right = document.createElement('div');
+      right.style.display = 'flex';
+      right.style.alignItems = 'center';
+      right.style.gap = '6px';
+
+      // Switch to this provider button
+      if (!isCurrentActive) {
+        const btnSelect = document.createElement('button');
+        btnSelect.type = 'button';
+        btnSelect.className = 'btn btn-sm btn-secondary';
+        btnSelect.style.fontSize = '11px';
+        btnSelect.style.padding = '2px 7px';
+        btnSelect.textContent = 'Use';
+        btnSelect.title = `Switch active provider to ${meta.shortName}`;
+        btnSelect.addEventListener('click', () => {
+          selProv.value = p;
+          if (meta.defaultModel && (!inpModel.value || inpModel.value.includes('/free') || inpModel.value.includes('gemini') || inpModel.value.includes('gpt-'))) {
+            inpModel.value = meta.defaultModel;
+          }
+          inpKey.value = '';
+          updateFormVisibility();
+          renderStoredKeysList();
+        });
+        right.appendChild(btnSelect);
+      }
+
+      // Modify / Set key button
+      const btnEdit = document.createElement('button');
+      btnEdit.type = 'button';
+      btnEdit.className = 'btn btn-sm btn-secondary';
+      btnEdit.style.fontSize = '11px';
+      btnEdit.style.padding = '2px 7px';
+      btnEdit.textContent = hasKey ? 'Edit Key' : 'Set Key';
+      btnEdit.addEventListener('click', () => {
+        selProv.value = p;
+        if (meta.defaultModel && (!inpModel.value || inpModel.value.includes('/free') || inpModel.value.includes('gemini') || inpModel.value.includes('gpt-'))) {
+          inpModel.value = meta.defaultModel;
+        }
+        updateFormVisibility();
+        renderStoredKeysList();
+        inpKey.focus();
+      });
+      right.appendChild(btnEdit);
+
+      // Clear key button
+      if (hasKey) {
+        const btnClear = document.createElement('button');
+        btnClear.type = 'button';
+        btnClear.className = 'btn btn-sm btn-icon';
+        btnClear.style.color = 'var(--danger-text)';
+        btnClear.textContent = '✕';
+        btnClear.title = `Delete stored key for ${meta.shortName}`;
+        btnClear.addEventListener('click', async () => {
+          const ok = await uiConfirm(`Clear stored API key for ${meta.name}?`, 'Clear API Key');
+          if (ok) {
+            try {
+              const resData = await api('/api/config/llm', {
+                method: 'POST',
+                body: { clear_key_for: p, test: false }
+              });
+              keysStatus = resData.keys_status || keysStatus;
+              if (keysStatus[p]) keysStatus[p] = { has_key: false, masked: '' };
+              updateFormVisibility();
+              renderStoredKeysList();
+              showToast(`Cleared API key for ${meta.shortName}`, 'info');
+            } catch (err) {
+              showToast(`Failed to clear key: ${err.message}`, 'error');
+            }
+          }
+        });
+        right.appendChild(btnClear);
+      }
+
+      row.appendChild(left);
+      row.appendChild(right);
+      storedKeysList.appendChild(row);
+    });
+  }
+
+  selProv.addEventListener('change', () => {
+    const meta = PROVIDER_METADATA[selProv.value];
+    if (meta && meta.defaultModel) {
+      inpModel.value = meta.defaultModel;
+    }
+    inpKey.value = '';
+    updateFormVisibility();
+    renderStoredKeysList();
+  });
+
   pill.addEventListener('click', openModal);
   btnClose.addEventListener('click', () => { modal.style.display = 'none'; });
   btnCancel.addEventListener('click', () => { modal.style.display = 'none'; });
@@ -2597,36 +3027,35 @@ function initLLMSettings() {
     testRes.style.display = 'block';
     testRes.style.background = 'var(--bg-subtle)';
     testRes.style.color = 'var(--text-muted)';
-    testRes.textContent = 'Verifying connection to model...';
+    testRes.textContent = `Verifying connection to ${model || provider}...`;
 
     try {
-      const res = await fetch('/api/config/llm', {
+      const data = await api('/api/config/llm', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ provider, model, base_url, key, test: true })
+        body: { provider, model, base_url, key, test: true }
       });
-      const data = await res.json();
-      if (data.ok) {
-        if (data.test && data.test.ok) {
-          testRes.style.background = 'rgba(46, 160, 67, 0.15)';
-          testRes.style.color = 'var(--success)';
-          testRes.textContent = `Connected! ${data.test.model} responded: "${data.test.reply}"`;
-          showToast(`LLM configured: ${data.test.model}`, 'success');
-          setTimeout(() => {
-            modal.style.display = 'none';
-            loadState();
-          }, 1200);
-        } else {
-          const err = data.test ? data.test.error : 'Connection test failed';
-          testRes.style.background = 'rgba(207, 34, 46, 0.15)';
-          testRes.style.color = 'var(--danger)';
-          testRes.textContent = `Error: ${err}`;
+      if (data.keys_status) {
+        keysStatus = data.keys_status;
+      }
+      if (data.test && data.test.ok) {
+        testRes.style.background = 'rgba(46, 160, 67, 0.15)';
+        testRes.style.color = 'var(--success)';
+        testRes.textContent = `Connected! ${data.test.model} responded: "${data.test.reply}"`;
+        showToast(`LLM configured: ${data.test.model}`, 'success');
+        updateFormVisibility();
+        renderStoredKeysList();
+        setTimeout(() => {
+          modal.style.display = 'none';
           loadState();
-        }
+        }, 1200);
       } else {
+        const err = data.test ? data.test.error : 'Connection test failed';
         testRes.style.background = 'rgba(207, 34, 46, 0.15)';
         testRes.style.color = 'var(--danger)';
-        testRes.textContent = data.error || 'Failed to save configuration';
+        testRes.textContent = `Error: ${err}`;
+        updateFormVisibility();
+        renderStoredKeysList();
+        loadState();
       }
     } catch (e) {
       testRes.style.background = 'rgba(207, 34, 46, 0.15)';
@@ -2644,8 +3073,12 @@ function initCalendarAuth() {
   if (btn) {
     btn.addEventListener('click', async () => {
       showToast('Requesting Full Calendar Access from macOS...', 'info');
-      await fetch('/api/calendar/request', { method: 'POST' });
-      loadState();
+      try {
+        await api('/api/calendar/request', { method: 'POST', body: {} });
+        loadState();
+      } catch (e) {
+        showToast('Could not request calendar access: ' + e.message, 'error');
+      }
     });
   }
 }
@@ -3225,13 +3658,16 @@ function renderInspectorTaskCard(task) {
               plannedMinutes: st.actual_minutes || st.minutes || 30,
               showDate: false,
               showNote: false,
+              allowSkip: true,
               onSave: async ({ minutes }) => {
+                const payload = { done: true };
+                if (minutes) payload.actual_minutes = minutes;
                 await api(`/api/tasks/${task.id}/subtasks/${st.id}/done`, {
                   method: 'POST',
-                  body: { actual_minutes: minutes, done: true }
+                  body: payload
                 });
                 st.status = 'done';
-                st.actual_minutes = minutes;
+                st.actual_minutes = minutes || null;
                 row.classList.add('done');
                 loadState();
               },
@@ -3250,6 +3686,7 @@ function renderInspectorTaskCard(task) {
               row.classList.remove('done');
               loadState();
             } catch (err) {
+              cb.checked = true;
               showToast('Failed to update subtask: ' + err.message, 'error');
             }
           }
@@ -3335,22 +3772,13 @@ function initEventInspector() {
     btnResched.addEventListener('click', () => {
       const sel = getInspectorSelection();
       if (!sel || !currentInspectedEvent) return;
-      const DAY_START = 8, DAY_END = 20;
-      let cand = new Date(sel.start.getTime() + 15 * 60000);
       const fakeBlock = { id: currentInspectedEvent.block_id || currentInspectedEvent.id };
-      for (let guard = 0; guard < 14 * 24 * 4; guard++) {
-        const startMin = cand.getHours() * 60 + cand.getMinutes();
-        const end = new Date(cand.getTime() + sel.mins * 60000);
-        const endMin = startMin + sel.mins;
-        if (startMin < DAY_START * 60) { cand.setHours(DAY_START, 0, 0, 0); continue; }
-        if (endMin > DAY_END * 60) { cand.setDate(cand.getDate() + 1); cand.setHours(DAY_START, 0, 0, 0); continue; }
-        if (cand > new Date() && findConflicts(cand, end, fakeBlock).length === 0) {
-          dateEl.value = fmtDate(cand);
-          startEl.value = fmtTime(cand);
-          refreshEventInspectorTime();
-          return;
-        }
-        cand = new Date(cand.getTime() + 15 * 60000);
+      const cand = findNextFreeSlot(sel.start, sel.mins, fakeBlock);
+      if (cand) {
+        dateEl.value = fmtDate(cand);
+        startEl.value = fmtTime(cand);
+        refreshEventInspectorTime();
+        return;
       }
       showToast('No free slot found in the next 2 weeks', 'warning');
     });
@@ -3811,7 +4239,3 @@ function openEventInspector(item, isBlock = false) {
 
   modal.style.display = 'flex';
 }
-
-String.prototype.title = function() {
-  return this.charAt(0).toUpperCase() + this.slice(1).toLowerCase();
-};

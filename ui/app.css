@@ -1434,3 +1434,54 @@ input[type="checkbox"], input[type="radio"] { accent-color: var(--accent); }
   border: 1px solid var(--border);
   color: var(--text-muted);
 }
+
+/* Model Selection & Multi-Provider Keys */
+.model-chip {
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  color: var(--text-muted);
+  font-size: 11px;
+  font-family: var(--mono);
+  padding: 3px 8px;
+  border-radius: 4px;
+  cursor: pointer;
+  transition: all 0.12s;
+  user-select: none;
+}
+.model-chip:hover {
+  background: var(--hover);
+  border-color: var(--border-focus);
+  color: var(--text);
+}
+.model-chip.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+}
+.stored-key-row {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  padding: 8px 10px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 12px;
+  gap: 8px;
+}
+.stored-key-row:hover {
+  border-color: var(--border-focus);
+}
+.badge-key-ok {
+  color: var(--success-text);
+  font-family: var(--mono);
+  font-size: 10.5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+}
+.badge-key-none {
+  color: var(--text-dim);
+  font-size: 11px;
+}

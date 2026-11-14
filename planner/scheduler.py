@@ -37,10 +37,26 @@ def round_up(d: datetime, step: int = 5) -> datetime:
 def parse_deadline(s: str):
     if not s:
         return None
-    s = s.strip().replace(" ", "T")
+    raw = str(s).strip()
+    if len(raw) == 10 and raw[4] == "-" and raw[7] == "-":
+        try:
+            d = datetime.strptime(raw, "%Y-%m-%d")
+            return d.replace(hour=23, minute=59)
+        except ValueError:
+            return None
+    iso_s = raw.replace(" ", "T")
+    if iso_s.endswith("Z") or iso_s.endswith("z"):
+        iso_s = iso_s[:-1] + "+00:00"
+    try:
+        d = datetime.fromisoformat(iso_s)
+        if d.tzinfo is not None:
+            d = d.astimezone().replace(tzinfo=None)
+        return d.replace(second=0, microsecond=0)
+    except ValueError:
+        pass
     for fmt in ("%Y-%m-%dT%H:%M:%S", "%Y-%m-%dT%H:%M", "%Y-%m-%d"):
         try:
-            d = datetime.strptime(s[:19], fmt)
+            d = datetime.strptime(iso_s[:19], fmt)
             if fmt == "%Y-%m-%d":
                 d = d.replace(hour=23, minute=59)
             return d
@@ -70,7 +86,7 @@ class Scheduler:
         self.task_load = {}
 
     # ---- free gaps of one day ----
-    def gaps(self, day: datetime) -> list:
+    def gaps(self, day: datetime, busy_list: list = None) -> list:
         start = at(day, self.w["day_start"])
         end = at(day, self.w["day_end"])
         earliest = round_up(self.now + timedelta(minutes=self.w["now_margin_min"]))
@@ -78,7 +94,8 @@ class Scheduler:
             return []
         start = max(start, earliest)
         free = [(start, end)]
-        for bs, be in self.busy:
+        src_busy = busy_list if busy_list is not None else self.busy
+        for bs, be in src_busy:
             if be <= start or bs >= end:
                 continue
             nxt = []
@@ -100,8 +117,24 @@ class Scheduler:
                 yield d
             d += timedelta(days=1)
 
-    def _order(self, gaps: list, pref: str) -> list:
+    def _order(self, gaps: list, pref: str, day: datetime = None) -> list:
         if pref == "afternoon":
+            # Split wide morning-to-evening gaps at 13:00 so afternoon slices come first
+            noon_break = at(day, "13:00") if day else (gaps[0][0].replace(hour=13, minute=0, second=0, microsecond=0) if gaps else None)
+            if noon_break:
+                aft, morn = [], []
+                min_sec = self.w["min_block_min"] * 60
+                for gs, ge in gaps:
+                    if ge <= noon_break:
+                        morn.append((gs, ge))
+                    elif gs >= noon_break:
+                        aft.append((gs, ge))
+                    else:
+                        if (ge - noon_break).total_seconds() >= min_sec:
+                            aft.append((noon_break, ge))
+                        if (noon_break - gs).total_seconds() >= min_sec:
+                            morn.append((gs, noon_break))
+                return aft + morn
             return sorted(gaps, key=lambda g: (g[0].hour < 13, g[0]))
         if pref == "evening":
             return sorted(gaps, key=lambda g: g[0], reverse=True)
@@ -119,22 +152,20 @@ class Scheduler:
         margin = timedelta(hours=w["deadline_margin_hours"])
         horizon = self.now + timedelta(days=w["horizon_days"])
         start_day = self.now
-        earliest_has_time = False
-        if earliest:
-            e_str = str(earliest).strip()
-            if ":" in e_str:
-                e0 = parse_deadline(e_str)
+        earliest_str = str(earliest or "").strip()
+        if earliest_str:
+            if ":" in earliest_str:
+                e0 = parse_deadline(earliest_str)
                 if e0:
-                    earliest_has_time = True
                     start_day = max(self.now, e0)
             else:
-                e0 = parse_deadline(e_str[:10])
+                e0 = parse_deadline(earliest_str[:10])
                 if e0:
                     start_day = max(self.now, e0.replace(hour=0, minute=0, second=0, microsecond=0))
         warnings = []
 
         def attempt(limit, weekends, task_cap):
-            # returns blocks or None; works on copies of busy/load
+            # returns blocks or None; works strictly on local copies without mutating self.busy
             busy, load, tload = list(self.busy), dict(self.load), {}
             blocks, cursor = [], start_day
             for st in subtasks:
@@ -149,8 +180,7 @@ class Scheduler:
                         room = min(room_day, room_task)
                         if room < min(w["min_block_min"], remaining):
                             continue
-                        self.busy = busy
-                        for gs, ge in self._order(self.gaps(day), pref):
+                        for gs, ge in self._order(self.gaps(day, busy_list=busy), pref, day=day):
                             if gs < cursor:
                                 gs = round_up(cursor)
                                 if ge - gs < timedelta(minutes=min(w["min_block_min"], remaining)):
@@ -187,12 +217,10 @@ class Scheduler:
                         if placed:
                             break
                     if not placed:
-                        self.busy = list(self.busy)
                         return None, busy, load
             return blocks, busy, load
 
-        original_busy = list(self.busy)
-        earliest_is_weekend = (earliest is not None and start_day.weekday() not in self.w["days"])
+        earliest_is_weekend = bool(earliest_str and start_day.weekday() not in self.w["days"])
         tries = []
         if deadline_dt:
             hard = deadline_dt - margin if deadline_dt - margin > self.now else deadline_dt
@@ -212,21 +240,20 @@ class Scheduler:
             if not earliest_is_weekend:
                 tries.append((horizon, True, w["max_day_min"], "uses weekends (weekdays are full)"))
         for limit, weekends, cap, note in tries:
-            self.busy = list(original_busy)
             blocks, busy, load = attempt(limit, weekends, cap)
             if blocks is not None:
                 self.busy, self.load = busy, load
                 if note:
                     warnings.append(note)
                 return {"blocks": blocks, "warnings": warnings, "unplaced": 0}
-        self.busy = original_busy
         total = sum(int(s["minutes"]) for s in subtasks)
-        return {"blocks": [], "warnings": ["no free time found in the next %d days" % w["horizon_days"]],
+        searched_days = max(w["horizon_days"], (horizon - self.now).days)
+        return {"blocks": [], "warnings": ["no free time found in the next %d days" % searched_days],
                 "unplaced": total}
 
 
 def free_minutes_by_day(cfg: dict, busy: list, days: int = 14, now: datetime = None) -> list:
-    """[(date, weekday, free_minutes)] — workload summary for prompts."""
+    """[(date, weekday, free_minutes, is_workday)] — workload summary for prompts."""
     sch = Scheduler(cfg, busy, now=now)
     now = sch.now
     out = []
@@ -236,3 +263,34 @@ def free_minutes_by_day(cfg: dict, busy: list, days: int = 14, now: datetime = N
         out.append((d.strftime("%Y-%m-%d"), d.strftime("%a"), free,
                     d.weekday() in cfg["work"]["days"]))
     return out
+
+
+def free_capacity_before(cfg: dict, busy: list, load: dict, deadline_dt: datetime,
+                         now: datetime = None, include_weekends: bool = False) -> dict:
+    """Computes effective schedulable minutes (respecting max_day_min) before deadline_dt."""
+    sch = Scheduler(cfg, busy, load=load, now=now)
+    now_dt = sch.now
+    if not deadline_dt or deadline_dt <= now_dt:
+        return {"free_minutes": 0, "work_days": 0}
+    w = cfg["work"]
+    total = 0
+    work_days = 0
+    day = now_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    end_day = deadline_dt.replace(hour=0, minute=0, second=0, microsecond=0)
+    while day <= end_day:
+        if include_weekends or day.weekday() in w["days"]:
+            dkey = day.strftime("%Y-%m-%d")
+            day_free = 0
+            for gs, ge in sch.gaps(day):
+                eff_end = min(ge, deadline_dt)
+                if eff_end > gs:
+                    mins = int((eff_end - gs).total_seconds() // 60)
+                    if mins >= w["min_block_min"]:
+                        day_free += mins
+            room_day = max(0, w["max_day_min"] - (load or {}).get(dkey, 0))
+            eff_day = min(day_free, room_day)
+            if eff_day > 0:
+                work_days += 1
+                total += eff_day
+        day += timedelta(days=1)
+    return {"free_minutes": total, "work_days": work_days}

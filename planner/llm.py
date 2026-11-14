@@ -11,12 +11,13 @@ from __future__ import annotations
 import json
 import os
 import re
+import threading
 import time
 import urllib.error
 import urllib.request
 from datetime import date
 
-from .config import DATA_DIR, expand
+from .config import DATA_DIR, LLM_PRESETS, expand
 from .db import now_iso
 
 
@@ -24,35 +25,166 @@ class LLMUnavailable(Exception):
     """Not configured, out of budget, or the endpoint failed."""
 
 
+_SECRET_WRITE_LOCK = threading.Lock()
+
+
+def _write_secret_file(path: str, content: str) -> None:
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(content)
+    except Exception:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+        raise
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def mask_api_key(k: str) -> str:
+    if not k:
+        return ""
+    k = str(k).strip()
+    if len(k) <= 8:
+        return "••••••••"
+    return k[:6] + "••••" + k[-4:]
+
+
+def load_provider_keys() -> dict:
+    keys_json_path = os.path.join(DATA_DIR, "llm_keys.json")
+    keys_dict = {}
+    json_exists = os.path.exists(keys_json_path)
+    if json_exists:
+        try:
+            with open(keys_json_path, encoding="utf-8") as f:
+                data = json.load(f)
+                if isinstance(data, dict):
+                    keys_dict = data
+        except Exception:
+            keys_dict = {}
+    else:
+        # One-time migration from legacy data/llm_key when llm_keys.json does not exist yet
+        legacy_path = os.path.join(DATA_DIR, "llm_key")
+        if os.path.exists(legacy_path):
+            try:
+                with open(legacy_path, encoding="utf-8") as f:
+                    old_k = f.read().strip()
+                    if old_k:
+                        keys_dict["gemini"] = old_k
+            except Exception:
+                pass
+
+    return keys_dict
+
+
+def save_provider_key(provider: str, key: str, active: bool = False):
+    prov = (provider or "gemini").strip().lower()
+    with _SECRET_WRITE_LOCK:
+        keys_dict = load_provider_keys()
+        clean_k = str(key or "").strip()
+        if clean_k:
+            keys_dict[prov] = clean_k
+        else:
+            keys_dict.pop(prov, None)
+
+        keys_json_path = os.path.join(DATA_DIR, "llm_keys.json")
+        _write_secret_file(keys_json_path, json.dumps(keys_dict, indent=2))
+
+        prov_file = os.path.join(DATA_DIR, f"llm_key_{prov}")
+        if clean_k:
+            _write_secret_file(prov_file, clean_k)
+        else:
+            if os.path.exists(prov_file):
+                try:
+                    os.remove(prov_file)
+                except OSError:
+                    pass
+
+
 class LLM:
     def __init__(self, cfg: dict, db):
         self.cfg = cfg
         self.db = db
+        self._budget_lock = threading.Lock()
+        self._inflight = 0
+        self._inflight_watch = 0
 
     # ---- configuration ----
     @property
     def c(self) -> dict:
         return self.cfg["llm"]
 
-    def api_key(self) -> str:
-        env = self.c.get("api_key_env") or ""
+    def api_key(self, provider: str = None) -> str:
+        prov = (provider or self.c.get("provider") or ("gemini" if "googleapis.com" in (self.c.get("base_url") or "") else "custom")).strip().lower()
+        env = self.c.get("api_key_env") if (not provider or provider == self.c.get("provider")) else None
         if env and os.environ.get(env):
             return os.environ[env].strip()
-        # Fallback env checks depending on provider / base_url
-        if "googleapis.com" in (self.c.get("base_url") or ""):
+        if prov == "gemini":
             for k in ("GEMINI_API_KEY", "GOOGLE_API_KEY"):
                 if os.environ.get(k):
                     return os.environ[k].strip()
-        else:
+        elif prov == "openrouter":
             if os.environ.get("OPENROUTER_API_KEY"):
                 return os.environ["OPENROUTER_API_KEY"].strip()
-        path = expand(self.c.get("key_file") or "") or os.path.join(DATA_DIR, "llm_key")
-        if os.path.exists(path):
-            with open(path, encoding="utf-8") as f:
-                return f.read().strip()
+        elif prov == "openai":
+            if os.environ.get("OPENAI_API_KEY"):
+                return os.environ["OPENAI_API_KEY"].strip()
+        elif prov == "groq":
+            if os.environ.get("GROQ_API_KEY"):
+                return os.environ["GROQ_API_KEY"].strip()
+        elif prov == "custom":
+            for k in ("CUSTOM_API_KEY", "OPENAI_API_KEY"):
+                if os.environ.get(k):
+                    return os.environ[k].strip()
+
+        # Check llm_keys.json
+        keys_dict = load_provider_keys()
+        if keys_dict.get(prov):
+            return str(keys_dict[prov]).strip()
+
+        # Check provider-specific file
+        prov_file = os.path.join(DATA_DIR, f"llm_key_{prov}")
+        if os.path.exists(prov_file):
+            try:
+                with open(prov_file, encoding="utf-8") as f:
+                    val = f.read().strip()
+                    if val:
+                        return val
+            except Exception:
+                pass
+
+        # Explicit key_file config OR legacy data/llm_key only when llm_keys.json does not exist yet
+        explicit_file = expand(self.c.get("key_file") or "")
+        if explicit_file and os.path.exists(explicit_file):
+            try:
+                with open(explicit_file, encoding="utf-8") as f:
+                    val = f.read().strip()
+                    if val and (not provider or provider == self.c.get("provider")):
+                        return val
+            except Exception:
+                pass
+        keys_json_path = os.path.join(DATA_DIR, "llm_keys.json")
+        if prov == "gemini" and not os.path.exists(keys_json_path):
+            legacy_path = os.path.join(DATA_DIR, "llm_key")
+            if os.path.exists(legacy_path):
+                try:
+                    with open(legacy_path, encoding="utf-8") as f:
+                        old = f.read().strip()
+                        if old:
+                            return old
+                except Exception:
+                    pass
         return ""
 
     def ready(self) -> bool:
+        prov = (self.c.get("provider") or "").lower()
+        if prov == "ollama":
+            return bool(self.c.get("base_url") and self.c.get("model"))
         return bool(self.c.get("base_url") and self.c.get("model") and
                     (self.api_key() or not self.c.get("api_key_env")))
 
@@ -60,21 +192,38 @@ class LLM:
     def used_today(self, purpose_prefix: str = "") -> int:
         today = date.today().isoformat()
         if purpose_prefix:
-            row = self.db.one("SELECT COUNT(*) n FROM llm_calls WHERE day=? AND purpose LIKE ?",
-                              (today, purpose_prefix + "%"))
+            row = self.db.one(
+                "SELECT COUNT(*) n FROM llm_calls WHERE day=? AND purpose != 'test' AND ok=1 AND purpose LIKE ?",
+                (today, purpose_prefix + "%")
+            )
         else:
-            row = self.db.one("SELECT COUNT(*) n FROM llm_calls WHERE day=?", (today,))
+            row = self.db.one(
+                "SELECT COUNT(*) n FROM llm_calls WHERE day=? AND purpose != 'test' AND ok=1",
+                (today,)
+            )
         return int(row["n"]) if row else 0
 
     def budget(self) -> dict:
         used = self.used_today()
         watch = self.used_today("watch")
-        is_gemini = "googleapis" in (self.c.get("base_url") or "")
-        default_daily = 1500 if is_gemini else 50
-        default_watch = 300 if is_gemini else 12
-        limit = int(self.c.get("daily_budget", default_daily))
-        watch_limit = int(self.c.get("watch_budget", default_watch))
-        provider = self.c.get("provider", "gemini" if is_gemini else ("openrouter" if "openrouter" in (self.c.get("base_url") or "") else "custom"))
+        base_url = (self.c.get("base_url") or "").lower()
+        is_gemini = "googleapis" in base_url
+        inferred_prov = "gemini" if is_gemini else ("openrouter" if "openrouter" in base_url else ("openai" if "openai.com" in base_url else ("groq" if "groq.com" in base_url else ("ollama" if "localhost" in base_url or "127.0.0.1" in base_url else "custom"))))
+        provider = (self.c.get("provider") or inferred_prov).lower()
+        preset = LLM_PRESETS.get(provider, {})
+        default_daily = preset.get("daily_budget", 1500 if provider == "gemini" else 50)
+        default_watch = preset.get("watch_budget", 300 if provider == "gemini" else 12)
+        raw_limit = self.c.get("daily_budget")
+        raw_watch = self.c.get("watch_budget")
+        # If provider isn't gemini but merged default 1500/300 leaked from DEFAULTS, use provider preset defaults
+        if provider != "gemini" and raw_limit == 1500 and "daily_budget" in preset:
+            limit = int(preset["daily_budget"])
+        else:
+            limit = int(raw_limit if raw_limit is not None else default_daily)
+        if provider != "gemini" and raw_watch == 300 and "watch_budget" in preset:
+            watch_limit = int(preset["watch_budget"])
+        else:
+            watch_limit = int(raw_watch if raw_watch is not None else default_watch)
         return {
             "used": used,
             "limit": limit,
@@ -85,18 +234,19 @@ class LLM:
             "model": self.c.get("model", ""),
             "provider": provider,
             "base_url": self.c.get("base_url", ""),
-            "has_key": bool(self.api_key()),
+            "has_key": bool(self.api_key()) or provider == "ollama",
         }
 
     def can_call(self, purpose: str) -> bool:
         if purpose == "test":
+            return self.ready()
+        with self._budget_lock:
+            b = self.budget()
+            if not b["ready"] or (b["used"] + self._inflight) >= b["limit"]:
+                return False
+            if purpose.startswith("watch") and (b["watch_used"] + self._inflight_watch) >= b["watch_limit"]:
+                return False
             return True
-        b = self.budget()
-        if not b["ready"] or b["remaining"] <= 0:
-            return False
-        if purpose.startswith("watch") and b["watch_used"] >= b["watch_limit"]:
-            return False
-        return True
 
     def test_connection(self) -> dict:
         """Verify endpoint and credentials with a tiny test call."""
@@ -111,76 +261,91 @@ class LLM:
 
     # ---- the call ----
     def chat(self, messages: list, purpose: str, max_tokens: int = 4500) -> str:
+        is_test = (purpose == "test")
+        is_watch = purpose.startswith("watch")
         if not self.ready():
             raise LLMUnavailable("LLM not configured (base_url/model/key)")
-        if not self.can_call(purpose):
+        with self._budget_lock:
             b = self.budget()
-            raise LLMUnavailable("daily LLM budget exhausted (%d/%d used%s)" % (
-                b["used"], b["limit"],
-                ", watcher cap reached" if purpose.startswith("watch") else ""))
-        url = self.c["base_url"].rstrip("/") + "/chat/completions"
-        body = {"model": self.c["model"], "messages": messages,
-                "temperature": self.c.get("temperature", 0.2), "max_tokens": max_tokens}
-        # Cap reasoning tokens on OpenRouter so reasoning models don't starve content
-        if "openrouter.ai" in url:
-            body["reasoning"] = {"max_tokens": 800}
+            if not is_test:
+                if (b["used"] + self._inflight) >= b["limit"]:
+                    raise LLMUnavailable("daily LLM budget exhausted (%d/%d used)" % (b["used"], b["limit"]))
+                if is_watch and (b["watch_used"] + self._inflight_watch) >= b["watch_limit"]:
+                    raise LLMUnavailable("daily LLM budget exhausted (%d/%d used, watcher cap reached)" % (b["used"], b["limit"]))
+                self._inflight += 1
+                if is_watch:
+                    self._inflight_watch += 1
 
-        headers = {"Content-Type": "application/json"}
-        if "openrouter.ai" in url:
-            headers["HTTP-Referer"] = "http://127.0.0.1/planner"
-            headers["X-Title"] = "Planner"
-        key = self.api_key()
-        if key:
-            headers["Authorization"] = "Bearer " + key
-        last_err = ""
-        for attempt in range(2):
-            req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
-            try:
-                with urllib.request.urlopen(req, timeout=self.c.get("timeout", 120)) as resp:
-                    payload = json.loads(resp.read().decode("utf-8", "replace"))
-                if payload.get("error"):
-                    err_val = payload["error"]
-                    msg = err_val.get("message", err_val) if isinstance(err_val, dict) else str(err_val)
-                    raise LLMUnavailable(str(msg)[:300])
-                choice = (payload.get("choices") or [{}])[0]
-                msg = choice.get("message", {})
-                text = msg.get("content") or ""
-                # If content is empty but model produced reasoning, check if reasoning has the text/JSON
-                if not text.strip() and msg.get("reasoning"):
-                    text = msg["reasoning"]
-                model_name = payload.get("model", "")
-                self._record(purpose, True, model_name, "")
-                if not text.strip():
-                    finish = choice.get("finish_reason", "unknown")
-                    raise LLMUnavailable("empty completion (finish_reason: %s) from %s" % (finish, model_name or "model"))
-                return strip_think(text)
-            except urllib.error.HTTPError as e:
-                detail = e.read().decode("utf-8", "replace")[:500]
-                msg = detail
+        try:
+            url = self.c["base_url"].rstrip("/") + "/chat/completions"
+            body = {"model": self.c["model"], "messages": messages,
+                    "temperature": self.c.get("temperature", 0.2), "max_tokens": max_tokens}
+            # Cap reasoning tokens on OpenRouter so reasoning models don't starve content
+            if "openrouter.ai" in url:
+                body["reasoning"] = {"max_tokens": 800}
+
+            headers = {"Content-Type": "application/json"}
+            if "openrouter.ai" in url:
+                headers["HTTP-Referer"] = "http://127.0.0.1/planner"
+                headers["X-Title"] = "Planner"
+            key = self.api_key()
+            if key:
+                headers["Authorization"] = "Bearer " + key
+            last_err = ""
+            for attempt in range(2):
+                req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
                 try:
-                    p = json.loads(detail)
-                    if isinstance(p, list) and p and isinstance(p[0], dict):
-                        p = p[0]
-                    if isinstance(p, dict) and "error" in p:
-                        e_val = p["error"]
-                        msg = e_val.get("message", detail) if isinstance(e_val, dict) else str(e_val)
-                except Exception:
-                    pass
-                last_err = "HTTP %d: %s" % (e.code, msg)
-                self._record(purpose, False, "", last_err)
-                if e.code in (429, 502, 503) and attempt == 0:
-                    time.sleep(4)
-                    continue
-                break
-            except LLMUnavailable as e:
-                last_err = str(e)
-                self._record(purpose, False, "", last_err)
-                break
-            except Exception as e:  # network, timeout, bad JSON
-                last_err = "%s: %s" % (type(e).__name__, e)
-                self._record(purpose, False, "", last_err)
-                break
-        raise LLMUnavailable(last_err or "LLM call failed")
+                    with urllib.request.urlopen(req, timeout=self.c.get("timeout", 120)) as resp:
+                        payload = json.loads(resp.read().decode("utf-8", "replace"))
+                    if payload.get("error"):
+                        err_val = payload["error"]
+                        msg = err_val.get("message", err_val) if isinstance(err_val, dict) else str(err_val)
+                        last_err = str(msg)[:300]
+                        self._record(purpose, False, payload.get("model", ""), last_err)
+                        break
+                    choice = (payload.get("choices") or [{}])[0]
+                    msg = choice.get("message", {})
+                    text = msg.get("content") or ""
+                    # If content is empty but model produced reasoning, check if reasoning has the text/JSON
+                    if not text.strip() and msg.get("reasoning"):
+                        text = msg["reasoning"]
+                    model_name = payload.get("model", "")
+                    if not text.strip():
+                        finish = choice.get("finish_reason", "unknown")
+                        last_err = "empty completion (finish_reason: %s) from %s" % (finish, model_name or "model")
+                        self._record(purpose, False, model_name, last_err)
+                        break
+                    self._record(purpose, True, model_name, "")
+                    return strip_think(text)
+                except urllib.error.HTTPError as e:
+                    detail = e.read().decode("utf-8", "replace")[:500]
+                    msg = detail
+                    try:
+                        p = json.loads(detail)
+                        if isinstance(p, list) and p and isinstance(p[0], dict):
+                            p = p[0]
+                        if isinstance(p, dict) and "error" in p:
+                            e_val = p["error"]
+                            msg = e_val.get("message", detail) if isinstance(e_val, dict) else str(e_val)
+                    except Exception:
+                        pass
+                    last_err = "HTTP %d: %s" % (e.code, msg)
+                    self._record(purpose, False, "", last_err)
+                    if e.code in (429, 502, 503) and attempt == 0:
+                        time.sleep(4)
+                        continue
+                    break
+                except Exception as e:  # network, timeout, bad JSON
+                    last_err = "%s: %s" % (type(e).__name__, e)
+                    self._record(purpose, False, "", last_err)
+                    break
+            raise LLMUnavailable(last_err or "LLM call failed")
+        finally:
+            if not is_test:
+                with self._budget_lock:
+                    self._inflight = max(0, self._inflight - 1)
+                    if is_watch:
+                        self._inflight_watch = max(0, self._inflight_watch - 1)
 
     def _record(self, purpose, ok, model, error):
         self.db.insert("llm_calls", {"ts": now_iso(), "day": date.today().isoformat(),

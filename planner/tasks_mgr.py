@@ -6,15 +6,15 @@ from __future__ import annotations
 import json
 from datetime import datetime, timedelta
 
-from . import memory
+from . import memory, proposals_mgr
 from .agents import task_agent
 from .calendar import dt, tag_of
 from .db import now_iso
-from .scheduler import Scheduler, parse_deadline, hm
+from .scheduler import Scheduler, parse_deadline, hm, free_capacity_before
 
 
 def find_conflicting_events(app, start, end, exclude_task_id: int = None, exclude_block_id: int = None) -> list:
-    """Finds all calendar events and other task blocks that overlap with [start, end]."""
+    """Finds all calendar events and active other task blocks that overlap with [start, end]."""
     s_dt = dt(str(start)[:16]) if isinstance(start, str) else start
     e_dt = dt(str(end)[:16]) if isinstance(end, str) else end
     conflicts = []
@@ -39,6 +39,16 @@ def find_conflicting_events(app, start, end, exclude_task_id: int = None, exclud
             ex_block_ids.add(r["id"])
             if r.get("event_id"):
                 ex_event_ids.add(r["event_id"])
+
+    # Ignore calendar events belonging to done/cancelled tasks whose DB blocks were cleaned up
+    inactive_brows = app.db.q(
+        "SELECT b.id, b.event_id FROM blocks b JOIN tasks t ON t.id = b.task_id "
+        "WHERE t.status IN ('done', 'cancelled') OR b.status IN ('done', 'removed')"
+    )
+    for r in inactive_brows:
+        ex_block_ids.add(r["id"])
+        if r.get("event_id"):
+            ex_event_ids.add(r["event_id"])
 
     for e in evs:
         if e.get("all_day") or not e.get("start") or not e.get("end"):
@@ -67,8 +77,11 @@ def find_conflicting_events(app, start, end, exclude_task_id: int = None, exclud
                     "event_id": eid
                 })
 
-    # 2. Database blocks (other proposed or scheduled blocks)
-    rows = app.db.q("SELECT b.*, t.title as task_title FROM blocks b JOIN tasks t ON t.id = b.task_id WHERE b.status IN ('proposed', 'scheduled')")
+    # 2. Database blocks (active proposed or scheduled blocks on open tasks)
+    rows = app.db.q(
+        "SELECT b.*, t.title as task_title FROM blocks b JOIN tasks t ON t.id = b.task_id "
+        "WHERE b.status IN ('proposed', 'scheduled') AND t.status IN ('draft', 'scheduled')"
+    )
     for b in rows:
         if b["id"] in ex_block_ids:
             continue
@@ -101,30 +114,31 @@ def find_nearest_free_slot(app, target_start, duration_minutes: int, exclude_tas
     s_dt = dt(str(target_start)[:16]) if isinstance(target_start, str) else target_start
     dur = max(15, int(duration_minutes or 30))
     e_dt = s_dt + timedelta(minutes=dur)
+    now_dt = datetime.now()
 
+    busy = app.busy(exclude_task_id=exclude_task_id, exclude_block_id=exclude_block_id)
     conflicts = find_conflicting_events(app, s_dt, e_dt, exclude_task_id=exclude_task_id, exclude_block_id=exclude_block_id)
+    busy_overlap = any(bs < e_dt and be > s_dt for bs, be in busy)
+
     w = app.cfg.get("work", {})
+    work_days = w.get("days", [0, 1, 2, 3, 4])
     day_start_h, day_start_m = hm(w.get("day_start", "09:00"))
     day_end_h, day_end_m = hm(w.get("day_end", "19:00"))
     ws = s_dt.replace(hour=day_start_h, minute=day_start_m, second=0, microsecond=0)
     we = s_dt.replace(hour=day_end_h, minute=day_end_m, second=0, microsecond=0)
+    is_target_workday = s_dt.weekday() in work_days or bool(w.get("weekend_if_needed", True))
 
-    if not conflicts and s_dt >= ws and e_dt <= we:
+    if (not conflicts and not busy_overlap and is_target_workday
+            and s_dt >= ws and e_dt <= we and s_dt >= now_dt - timedelta(minutes=5)):
         return s_dt, e_dt
 
-    busy = app.busy(exclude_task_id=exclude_task_id)
-    if exclude_block_id and not exclude_task_id:
-        b_row = app.db.one("SELECT start, end FROM blocks WHERE id=?", (int(exclude_block_id),))
-        if b_row:
-            b_s, b_e = dt(b_row["start"]), dt(b_row["end"])
-            busy = [inv for inv in busy if not (inv[0] == b_s and inv[1] == b_e)]
-
-    sch = Scheduler(app.cfg, busy=busy, now=min(datetime.now(), s_dt))
+    sch = Scheduler(app.cfg, busy=busy, now=now_dt)
+    search_origin = max(s_dt, now_dt)
     candidates = []
 
-    for day_offset in range(14):
-        d_day = (s_dt + timedelta(days=day_offset)).replace(hour=0, minute=0, second=0, microsecond=0)
-        is_work_day = d_day.weekday() in w.get("days", [0, 1, 2, 3, 4])
+    for day_offset in range(28):
+        d_day = (search_origin + timedelta(days=day_offset)).replace(hour=0, minute=0, second=0, microsecond=0)
+        is_work_day = d_day.weekday() in work_days
         if not is_work_day and not w.get("weekend_if_needed", True):
             continue
         gaps = sch.gaps(d_day)
@@ -132,7 +146,7 @@ def find_nearest_free_slot(app, target_start, duration_minutes: int, exclude_tas
             gap_dur = (ge - gs).total_seconds() / 60
             if gap_dur < dur:
                 continue
-            if gs <= s_dt and (s_dt + timedelta(minutes=dur)) <= ge:
+            if gs <= s_dt and (s_dt + timedelta(minutes=dur)) <= ge and s_dt >= now_dt - timedelta(minutes=5):
                 return s_dt, s_dt + timedelta(minutes=dur)
             elif gs >= s_dt:
                 cand_s = gs
@@ -157,7 +171,7 @@ def find_nearest_free_slot(app, target_start, duration_minutes: int, exclude_tas
         candidates.sort(key=lambda x: x[0])
         return candidates[0][1], candidates[0][2]
 
-    return s_dt, e_dt
+    raise ValueError(f"No free working slot of {dur}m available near {s_dt.strftime('%Y-%m-%d %H:%M')}")
 
 
 def submit_task_input(app, input_text: str, category: str = "", target_task_id: int = None, on_trace=None) -> dict:
@@ -181,6 +195,21 @@ def submit_task_input(app, input_text: str, category: str = "", target_task_id: 
         return res
 
     # Mode B: Create and plan a new task
+    cal = memory.effective_multiplier(app.db, plan["category"])
+    mult = float(cal["ratio"])
+    scaled_subs = []
+    for s in plan["subtasks"]:
+        raw_m = max(15, int(s["minutes"]))
+        scaled_m = max(15, int(round(raw_m * mult / 5.0) * 5))
+        scaled_subs.append({
+            "title": s["title"],
+            "raw_minutes": raw_m,
+            "minutes": scaled_m,
+            "applied_mult": mult,
+            "notes": s.get("notes", ""),
+        })
+    total_est = sum(s["minutes"] for s in scaled_subs)
+
     task_id = app.db.insert("tasks", {
         "created_at": now_iso(),
         "updated_at": now_iso(),
@@ -189,7 +218,7 @@ def submit_task_input(app, input_text: str, category: str = "", target_task_id: 
         "category": plan["category"],
         "summary": plan["summary"],
         "complexity": plan["complexity"],
-        "estimate_minutes": plan["estimate_minutes"],
+        "estimate_minutes": total_est,
         "confidence": plan["confidence"],
         "deadline": plan["deadline"],
         "deadline_source": plan["deadline_source"],
@@ -203,44 +232,67 @@ def submit_task_input(app, input_text: str, category: str = "", target_task_id: 
     })
 
     sub_keys = []
-    for i, s in enumerate(plan["subtasks"]):
+    for i, s in enumerate(scaled_subs):
         sid = app.db.insert("subtasks", {
             "task_id": task_id,
             "idx": i,
             "title": s["title"],
+            "raw_minutes": s["raw_minutes"],
+            "applied_mult": s["applied_mult"],
             "minutes": s["minutes"],
             "notes": s.get("notes", ""),
             "status": "todo"
         })
         sub_keys.append({"key": sid, "title": s["title"], "minutes": s["minutes"]})
 
+    warnings = list(plan.get("warnings") or [])
     prefs = plan.get("prefs") or {}
     fixed_blocks = prefs.get("fixed_blocks")
     target_cal = app.calendar_for(plan["category"])
+    busy = app.busy(exclude_task_id=task_id)
+    load = app.day_load(exclude_task_id=task_id)
 
+    if plan.get("deadline"):
+        dl_dt = parse_deadline(plan["deadline"])
+        if dl_dt:
+            cap = free_capacity_before(app.cfg, busy, load, dl_dt,
+                                       include_weekends=bool(app.cfg.get("work", {}).get("weekend_if_needed", True)))
+            if total_est > cap["free_minutes"]:
+                warnings.append(
+                    f"Deadline tightness: {total_est}m needed before {dl_dt.strftime('%Y-%m-%d %H:%M')}, "
+                    f"~{cap['free_minutes']}m free across {cap['work_days']} day(s)."
+                )
+
+    covered_sub_ids = set()
     if isinstance(fixed_blocks, list) and fixed_blocks:
-        placed_any = False
         for i, fb in enumerate(fixed_blocks):
             if not isinstance(fb, dict) or not fb.get("start"):
                 continue
-            s_str = str(fb["start"]).strip()[:16]
-            e_str = str(fb.get("end") or "").strip()[:16]
-            dur_m = sub_keys[min(i, len(sub_keys) - 1)]["minutes"] if sub_keys else 60
-            if not e_str:
-                e_str = (dt(s_str) + timedelta(minutes=dur_m)).strftime("%Y-%m-%dT%H:%M")
-            else:
-                dur_m = max(15, int((dt(e_str) - dt(s_str)).total_seconds() // 60))
+            try:
+                s_dt = dt(str(fb["start"]).strip()[:16])
+                dur_m = sub_keys[min(i, len(sub_keys) - 1)]["minutes"] if sub_keys else 60
+                if fb.get("end"):
+                    e_dt = dt(str(fb["end"]).strip()[:16])
+                    dur_m = max(15, int((e_dt - s_dt).total_seconds() // 60))
+                free_s, free_e = find_nearest_free_slot(app, s_dt, dur_m, exclude_task_id=task_id)
+            except Exception as exc:
+                warnings.append(f"Skipped fixed block hint ({fb.get('start')}): {exc}")
+                continue
 
-            conflicts = find_conflicting_events(app, s_str, e_str, exclude_task_id=task_id)
-            if conflicts:
-                free_s, free_e = find_nearest_free_slot(app, s_str, dur_m, exclude_task_id=task_id)
-                s_str = free_s.strftime("%Y-%m-%dT%H:%M")
-                e_str = free_e.strftime("%Y-%m-%dT%H:%M")
-                c_names = ", ".join(c["title"] for c in conflicts[:2])
-                app.toast(f"Shifted fixed block to {s_str[11:16]}–{e_str[11:16]} to avoid conflict with '{c_names}'", "info")
+            if free_s != s_dt:
+                warnings.append(
+                    f"Shifted requested slot {s_dt.strftime('%Y-%m-%d %H:%M')} to "
+                    f"{free_s.strftime('%Y-%m-%d %H:%M')}–{free_e.strftime('%H:%M')} to fit working hours/free time."
+                )
 
-            sub_ref = sub_keys[min(i, len(sub_keys) - 1)]["key"] if sub_keys else None
-            b_title = fb.get("title") or (f"{plan['title']} ({sub_keys[min(i, len(sub_keys)-1)]['title']})" if len(sub_keys) > 1 else plan["title"])
+            s_str = free_s.strftime("%Y-%m-%dT%H:%M")
+            e_str = free_e.strftime("%Y-%m-%dT%H:%M")
+            sub_ref = sub_keys[i]["key"] if i < len(sub_keys) else (sub_keys[-1]["key"] if sub_keys else None)
+            if sub_ref is not None:
+                covered_sub_ids.add(sub_ref)
+            b_title = fb.get("title") or (
+                f"{plan['title']} ({sub_keys[min(i, len(sub_keys)-1)]['title']})" if len(sub_keys) > 1 else plan["title"]
+            )
             app.db.insert("blocks", {
                 "task_id": task_id,
                 "subtask_id": sub_ref,
@@ -252,56 +304,63 @@ def submit_task_input(app, input_text: str, category: str = "", target_task_id: 
                 "title": b_title,
                 "pinned": 1
             })
-            placed_any = True
-        if placed_any:
-            app.notify("tasks_changed", {"action": "draft_ready", "id": task_id})
-            return get_task_full(app, task_id)
+            busy.append((free_s, free_e))
+            dk = free_s.strftime("%Y-%m-%d")
+            load[dk] = load.get(dk, 0) + int((free_e - free_s).total_seconds() // 60)
 
-    # Run deterministic placement into calendar gaps
-    busy = app.busy(exclude_task_id=task_id)
-    load = app.day_load(exclude_task_id=task_id)
-    sch = Scheduler(app.cfg, busy=busy, load=load)
+    rem_subs = [sk for sk in sub_keys if sk["key"] not in covered_sub_ids]
+    if rem_subs:
+        sch = Scheduler(app.cfg, busy=busy, load=load)
+        placement = sch.place(
+            subtasks=rem_subs,
+            deadline=plan["deadline"],
+            earliest=prefs.get("earliest"),
+            pref=prefs.get("preferred_time", "any"),
+            max_block=prefs.get("max_block_minutes"),
+            spread=prefs.get("spread", True)
+        )
+        for b in placement["blocks"]:
+            app.db.insert("blocks", {
+                "task_id": task_id,
+                "subtask_id": b["key"],
+                "start": b["start"],
+                "end": b["end"],
+                "status": "proposed",
+                "calendar": target_cal,
+                "event_id": "",
+                "title": f"{plan['title']} ({b['title']})" if len(sub_keys) > 1 else plan["title"],
+                "pinned": 0
+            })
+        warnings.extend(placement.get("warnings") or [])
 
-    placement = sch.place(
-        subtasks=sub_keys,
-        deadline=plan["deadline"],
-        earliest=prefs.get("earliest"),
-        pref=prefs.get("preferred_time", "any"),
-        max_block=prefs.get("max_block_minutes"),
-        spread=prefs.get("spread", True)
-    )
-
-    for b in placement["blocks"]:
-        app.db.insert("blocks", {
-            "task_id": task_id,
-            "subtask_id": b["key"],
-            "start": b["start"],
-            "end": b["end"],
-            "status": "proposed",
-            "calendar": target_cal,
-            "event_id": "",
-            "title": f"{plan['title']} ({b['title']})" if len(sub_keys) > 1 else plan['title'],
-            "pinned": 0
-        })
-
-    if placement.get("warnings"):
-        app.db.update("tasks", task_id, {"warnings_json": placement["warnings"]})
+    if warnings:
+        app.db.update("tasks", task_id, {"warnings_json": warnings})
 
     app.notify("tasks_changed", {"action": "draft_ready", "id": task_id})
     return get_task_full(app, task_id)
 
 
-def _clean_task_calendar_events(app, task_id: int, known_event_ids: list = None) -> int:
-    """Deletes all Apple Calendar events associated with task_id.
-    Deletes known event IDs and scans live calendar for any event tagged
-    with this task or its blocks, ensuring no ghost/duplicate events are left behind.
-    """
+def _clean_task_calendar_events(app, task_id: int, known_event_ids: list = None,
+                                only_block_ids: set = None, preserve_block_ids: set = None) -> int:
+    """Deletes Apple Calendar events associated with task_id (preserving kept blocks if specified)."""
     deleted = 0
     to_delete = set(known_event_ids or [])
+    preserved_b = {int(bid) for bid in (preserve_block_ids or ())}
+    preserved_e = set()
 
     block_rows = app.db.q("SELECT id, event_id FROM blocks WHERE task_id=?", (task_id,))
-    task_block_ids = {int(b["id"]) for b in block_rows if b.get("id")}
     for b in block_rows:
+        if int(b["id"]) in preserved_b and b.get("event_id"):
+            preserved_e.add(str(b["event_id"]).strip())
+
+    if only_block_ids is not None:
+        target_block_ids = {int(bid) for bid in only_block_ids} - preserved_b
+        target_rows = [b for b in block_rows if int(b["id"]) in target_block_ids]
+    else:
+        target_block_ids = {int(b["id"]) for b in block_rows if b.get("id")} - preserved_b
+        target_rows = [b for b in block_rows if int(b["id"]) not in preserved_b]
+
+    for b in target_rows:
         if b.get("event_id"):
             to_delete.add(str(b["event_id"]).strip())
 
@@ -312,20 +371,25 @@ def _clean_task_calendar_events(app, task_id: int, known_event_ids: list = None)
 
     for ev in events:
         eid = str(ev.get("id") or ev.get("item_id") or "").strip()
+        if eid and eid in preserved_e:
+            continue
         notes = str(ev.get("notes") or "")
         k, ref = tag_of(ev)
+        if k == "block" and ref in preserved_b:
+            continue
 
         matches = False
         if eid and eid in to_delete:
             matches = True
         elif f"Planner Task #{task_id}" in notes or f"planner:task={task_id}" in notes:
             matches = True
-        elif k == "block" and ref in task_block_ids:
+        elif k == "block" and ref in target_block_ids:
             matches = True
 
         if matches and eid:
             to_delete.add(eid)
 
+    to_delete -= preserved_e
     for eid in to_delete:
         if not eid:
             continue
@@ -335,12 +399,14 @@ def _clean_task_calendar_events(app, task_id: int, known_event_ids: list = None)
         except Exception:
             pass
 
+    if deleted:
+        app.note_cal_write()
     return deleted
 
 
 def reschedule_task_blocks(app, task_id: int, earliest: str = None, preferred_time: str = None,
                            deadline: str = None) -> dict:
-    """Re-places all blocks of an existing task under updated scheduling constraints."""
+    """Re-places remaining unfinished blocks of an existing task under updated scheduling constraints."""
     t = app.db.one("SELECT * FROM tasks WHERE id=?", (task_id,))
     if not t:
         raise ValueError(f"Task #{task_id} not found")
@@ -354,9 +420,14 @@ def reschedule_task_blocks(app, task_id: int, earliest: str = None, preferred_ti
     if preferred_time in ("morning", "afternoon", "evening", "any"):
         prefs["preferred_time"] = preferred_time
     new_dl = t.get("deadline") or ""
-    if deadline:
-        parsed = parse_deadline(str(deadline))
-        if parsed:
+    if deadline is not None:
+        raw_dl = str(deadline or "").strip()
+        if not raw_dl:
+            new_dl = ""
+        else:
+            parsed = parse_deadline(raw_dl)
+            if not parsed:
+                raise ValueError(f"Could not parse deadline: {raw_dl!r}")
             new_dl = parsed.strftime("%Y-%m-%dT%H:%M")
 
     app.db.update("tasks", task_id, {
@@ -365,18 +436,38 @@ def reschedule_task_blocks(app, task_id: int, earliest: str = None, preferred_ti
         "updated_at": now_iso()
     })
 
-    # Remove old calendar events if the task was scheduled
-    _clean_task_calendar_events(app, task_id)
-    app.db.x("DELETE FROM blocks WHERE task_id=?", (task_id,))
+    subs = app.db.q("SELECT * FROM subtasks WHERE task_id=? ORDER BY idx, id", (task_id,))
+    if subs and all(s.get("status") == "done" for s in subs):
+        app.notify("tasks_changed", {"action": "rescheduled", "id": task_id})
+        return get_task_full(app, task_id)
 
-    subs = app.db.q("SELECT * FROM subtasks WHERE task_id=? ORDER BY idx", (task_id,))
-    sub_keys = [{"key": s["id"], "title": s["title"], "minutes": s["minutes"]}
-                for s in subs if s.get("status") != "done"]
-    if not sub_keys:
+    all_blocks = app.db.q("SELECT * FROM blocks WHERE task_id=?", (task_id,))
+    kept_done_blocks = [b for b in all_blocks if b.get("status") == "done"]
+    del_block_ids = [b["id"] for b in all_blocks if b.get("status") != "done"]
+
+    if del_block_ids:
+        kept_bids = {int(kb["id"]) for kb in kept_done_blocks}
+        _clean_task_calendar_events(app, task_id, only_block_ids=set(del_block_ids), preserve_block_ids=kept_bids)
+        placeholders = ",".join("?" for _ in del_block_ids)
+        app.db.x(f"DELETE FROM blocks WHERE id IN ({placeholders})", tuple(del_block_ids))
+
+    if subs:
+        sub_keys = [{"key": s["id"], "title": s["title"], "minutes": s["minutes"]}
+                    for s in subs if s.get("status") != "done"]
+    else:
         sub_keys = [{"key": None, "title": t["title"] or "Work", "minutes": max(30, int(t.get("estimate_minutes") or 60))}]
 
     busy = app.busy(exclude_task_id=task_id)
     load = app.day_load(exclude_task_id=task_id)
+    for kb in kept_done_blocks:
+        try:
+            ks, ke = dt(kb["start"]), dt(kb["end"])
+            busy.append((ks, ke))
+            dk = ks.strftime("%Y-%m-%d")
+            load[dk] = load.get(dk, 0) + int((ke - ks).total_seconds() // 60)
+        except Exception:
+            pass
+
     sch = Scheduler(app.cfg, busy=busy, load=load)
     placement = sch.place(
         subtasks=sub_keys,
@@ -387,6 +478,20 @@ def reschedule_task_blocks(app, task_id: int, earliest: str = None, preferred_ti
         spread=prefs.get("spread", True)
     )
 
+    warnings = list(placement.get("warnings") or [])
+    if new_dl:
+        dl_dt = parse_deadline(new_dl)
+        if dl_dt:
+            needed = sum(s["minutes"] for s in sub_keys)
+            cap = free_capacity_before(app.cfg, busy, load, dl_dt,
+                                       include_weekends=bool(app.cfg.get("work", {}).get("weekend_if_needed", True)))
+            if needed > cap["free_minutes"]:
+                warnings.append(
+                    f"Deadline tightness: {needed}m left before {dl_dt.strftime('%Y-%m-%d %H:%M')}, "
+                    f"~{cap['free_minutes']}m free."
+                )
+
+    app.db.update("tasks", task_id, {"warnings_json": warnings})
     target_cal = app.calendar_for(t["category"])
     for b in placement["blocks"]:
         app.db.insert("blocks", {
@@ -417,7 +522,9 @@ def update_task_deadline(app, task_id: int, deadline: str, replan: bool = False)
         dl_str = ""
     else:
         parsed = parse_deadline(raw)
-        dl_str = parsed.strftime("%Y-%m-%dT%H:%M") if parsed else raw[:16]
+        if not parsed:
+            raise ValueError(f"Could not parse deadline: {raw!r}")
+        dl_str = parsed.strftime("%Y-%m-%dT%H:%M")
     app.db.update("tasks", task_id, {
         "deadline": dl_str,
         "deadline_source": "user" if dl_str else "",
@@ -434,94 +541,155 @@ def apply_task_edits(app, edits: list, reply: str = "", trace: list = None,
     """Executes one or more agent-requested edits on existing tasks/blocks."""
     last_tid = int(fallback_task_id) if fallback_task_id else None
     applied = []
+    errors = []
+
+    def _to_int(val):
+        try:
+            return int(val)
+        except (TypeError, ValueError):
+            return None
 
     for e in edits:
         if not isinstance(e, dict):
             continue
-        action = (e.get("action") or "move_block").strip().lower()
-        tid = int(fallback_task_id) if fallback_task_id else (int(e.get("task_id")) if e.get("task_id") else None)
-        bid = e.get("block_id")
+        action = str(e.get("action") or "move_block").strip().lower()
+        tid = int(fallback_task_id) if fallback_task_id else _to_int(e.get("task_id"))
+        bid = _to_int(e.get("block_id"))
 
-        if bid:
-            b_row = app.db.one("SELECT task_id FROM blocks WHERE id=?", (int(bid),))
-            if b_row:
-                if fallback_task_id and b_row["task_id"] != int(fallback_task_id):
-                    # Re-anchor to the fallback task's block if block_id belongs to another task
-                    t_blocks = app.db.q("SELECT id FROM blocks WHERE task_id=? ORDER BY start", (int(fallback_task_id),))
-                    bid = t_blocks[0]["id"] if t_blocks else None
-                elif not tid:
-                    tid = b_row["task_id"]
-        if tid:
-            tid = int(tid)
+        if e.get("block_id") is not None and bid is None:
+            errors.append(f"Invalid block_id: {e.get('block_id')!r}")
+            continue
+
+        if bid is not None:
+            b_row = app.db.one("SELECT id, task_id FROM blocks WHERE id=?", (bid,))
+            if not b_row:
+                errors.append(f"Block #{bid} not found")
+                continue
+            if fallback_task_id and b_row["task_id"] != int(fallback_task_id):
+                errors.append(f"Block #{bid} belongs to Task #{b_row['task_id']}, not Task #{fallback_task_id}")
+                continue
+            if tid is None:
+                tid = b_row["task_id"]
+            elif b_row["task_id"] != tid and action != "swap_blocks":
+                errors.append(f"Block #{bid} belongs to Task #{b_row['task_id']}, not Task #{tid}")
+                continue
+
+        if tid is not None:
             last_tid = tid
 
-        if action == "move_block":
-            b = None
-            if bid:
-                b = app.db.one("SELECT * FROM blocks WHERE id=?", (int(bid),))
-            elif tid:
-                b_list = app.db.q("SELECT * FROM blocks WHERE task_id=? ORDER BY start", (tid,))
-                if b_list:
-                    b = b_list[0]
-            if b and e.get("new_start"):
-                ns = str(e["new_start"]).strip()[:16]
-                if len(ns) == 10:
-                    ns += "T09:00"
-                if e.get("new_end"):
-                    ne = str(e["new_end"]).strip()[:16]
+        try:
+            if action == "move_block":
+                b = None
+                if bid is not None:
+                    b = app.db.one("SELECT * FROM blocks WHERE id=?", (bid,))
+                elif tid is not None:
+                    b_list = app.db.q("SELECT * FROM blocks WHERE task_id=? ORDER BY start", (tid,))
+                    if len(b_list) == 1:
+                        b = b_list[0]
+                    elif b_list:
+                        errors.append(f"move_block requires a valid block_id when Task #{tid} has {len(b_list)} blocks")
+                        continue
+                if b and e.get("new_start"):
+                    ns = str(e["new_start"]).strip()[:16]
+                    if len(ns) == 10:
+                        ns += "T09:00"
+                    if e.get("new_end"):
+                        ne = str(e["new_end"]).strip()[:16]
+                    else:
+                        dur = dt(b["end"]) - dt(b["start"])
+                        ne = (dt(ns) + dur).strftime("%Y-%m-%dT%H:%M")
+                    moved = move_block(app, b["id"], ns, ne)
+                    if e.get("deadline") and tid:
+                        update_task_deadline(app, tid, e["deadline"])
+                    final_s = moved.get("start") if moved else ns
+                    final_e = moved.get("end") if moved else ne
+                    note = " (adjusted to nearest free slot)" if final_s != ns else ""
+                    applied.append(f"Moved block #{b['id']} to {final_s}–{final_e}{note}")
                 else:
-                    dur = dt(b["end"]) - dt(b["start"])
-                    ne = (dt(ns) + dur).strftime("%Y-%m-%dT%H:%M")
-                moved = move_block(app, b["id"], ns, ne)
-                if e.get("deadline") and tid:
-                    update_task_deadline(app, tid, e["deadline"])
-                final_s = moved.get("start") if moved else ns
-                final_e = moved.get("end") if moved else ne
-                note = " (shifted to avoid conflict)" if final_s != ns else ""
-                applied.append(f"Moved block #{b['id']} to {final_s}–{final_e}{note}")
+                    errors.append("move_block missing target block or new_start")
 
-        elif action == "reschedule_task" and tid:
-            reschedule_task_blocks(
-                app, tid,
-                earliest=e.get("earliest"),
-                preferred_time=e.get("preferred_time"),
-                deadline=e.get("deadline")
-            )
-            applied.append(f"Rescheduled task #{tid}")
+            elif action == "reschedule_task":
+                if not tid:
+                    errors.append("reschedule_task requires a valid task_id")
+                    continue
+                reschedule_task_blocks(
+                    app, tid,
+                    earliest=e.get("earliest"),
+                    preferred_time=e.get("preferred_time"),
+                    deadline=e.get("deadline")
+                )
+                applied.append(f"Rescheduled task #{tid}")
 
-        elif action == "update_deadline" and tid:
-            update_task_deadline(app, tid, e.get("deadline") or "")
-            applied.append(f"Updated deadline of task #{tid}")
+            elif action == "update_deadline":
+                if not tid:
+                    errors.append("update_deadline requires a valid task_id")
+                    continue
+                update_task_deadline(app, tid, e.get("deadline") or "")
+                applied.append(f"Updated deadline of task #{tid}")
 
-        elif action == "rename_task" and tid and e.get("title"):
-            rename_task(app, tid, str(e["title"]))
-            applied.append(f"Renamed task #{tid}")
+            elif action == "rename_task":
+                if not tid or not e.get("title"):
+                    errors.append("rename_task requires valid task_id and title")
+                    continue
+                rename_task(app, tid, str(e["title"]))
+                applied.append(f"Renamed task #{tid}")
 
-        elif action == "delete_task" and tid:
-            delete_task(app, tid)
-            applied.append(f"Deleted task #{tid}")
+            elif action == "delete_task":
+                if not tid:
+                    errors.append("delete_task requires a valid task_id")
+                    continue
+                t_del = app.db.one("SELECT id, title FROM tasks WHERE id=?", (tid,))
+                if not t_del:
+                    errors.append(f"Task #{tid} not found")
+                    continue
+                pid = proposals_mgr.create_proposal(
+                    app, "task_agent",
+                    f"Confirm delete: Task #{tid} ({t_del['title']})",
+                    reply or "Deletion requested via chat.",
+                    [{"type": "delete_task", "task_id": tid}]
+                )
+                applied.append(
+                    f"Created Inbox confirmation proposal #{pid} to delete Task #{tid}"
+                    if pid else f"Pending confirmation already exists to delete Task #{tid}"
+                )
 
-        elif action == "remove_block" and bid:
-            remove_block(app, int(bid))
-            applied.append(f"Removed block #{bid}")
+            elif action == "remove_block":
+                if bid is None:
+                    errors.append("remove_block requires a valid block_id")
+                    continue
+                pid = proposals_mgr.create_proposal(
+                    app, "task_agent",
+                    f"Confirm remove: Block #{bid}",
+                    reply or "Block removal requested via chat.",
+                    [{"type": "remove_block", "block_id": bid}]
+                )
+                applied.append(
+                    f"Created Inbox confirmation proposal #{pid} to remove Block #{bid}"
+                    if pid else f"Pending confirmation already exists to remove Block #{bid}"
+                )
 
-        elif action == "add_block" and tid and e.get("new_start"):
-            t_row = app.db.one("SELECT * FROM tasks WHERE id=?", (tid,))
-            if t_row:
+            elif action == "add_block" and tid and e.get("new_start"):
+                t_row = app.db.one("SELECT * FROM tasks WHERE id=?", (tid,))
+                if not t_row:
+                    errors.append(f"Task #{tid} not found")
+                    continue
                 ns = str(e["new_start"]).strip()[:16]
                 if len(ns) == 10:
                     ns += "T09:00"
                 ne = str(e.get("new_end") or "").strip()[:16]
                 if not ne:
                     ne = (dt(ns) + timedelta(minutes=60)).strftime("%Y-%m-%dT%H:%M")
-                dur_m = max(15, int((dt(ne) - dt(ns)).total_seconds() // 60))
-                conflicts = find_conflicting_events(app, ns, ne, exclude_task_id=tid)
-                if conflicts:
-                    free_s, free_e = find_nearest_free_slot(app, ns, dur_m, exclude_task_id=tid)
-                    ns = free_s.strftime("%Y-%m-%dT%H:%M")
-                    ne = free_e.strftime("%Y-%m-%dT%H:%M")
-                    c_names = ", ".join(c["title"] for c in conflicts[:2])
-                    app.toast(f"Shifted new block to {ns[11:16]}–{ne[11:16]} to avoid conflict with '{c_names}'", "info")
+                s_dt, e_dt = dt(ns), dt(ne)
+                dur_m = max(15, int((e_dt - s_dt).total_seconds() // 60))
+                free_s, free_e = find_nearest_free_slot(app, s_dt, dur_m, exclude_task_id=tid)
+                if free_s != s_dt:
+                    app.toast(
+                        f"Adjusted new block to {free_s.strftime('%H:%M')}–{free_e.strftime('%H:%M')} "
+                        "to fit working hours/free time",
+                        "info"
+                    )
+                ns = free_s.strftime("%Y-%m-%dT%H:%M")
+                ne = free_e.strftime("%Y-%m-%dT%H:%M")
                 b_title = str(e.get("title") or t_row["title"] or "Work block").strip()
                 target_cal = app.calendar_for(t_row["category"])
                 app.db.insert("blocks", {
@@ -540,18 +708,32 @@ def apply_task_edits(app, edits: list, reply: str = "", trace: list = None,
                 realign_task_subtask_order(app, tid)
                 applied.append(f"Added block to task #{tid} ({ns}–{ne})")
 
-        elif action == "swap_blocks" and bid and e.get("other_block_id"):
-            other_bid = int(e["other_block_id"])
-            swap_res = swap_blocks(app, int(bid), other_bid)
-            applied.append(swap_res.get("summary") or f"Swapped block #{bid} with block #{other_bid}")
+            elif action == "swap_blocks":
+                other_bid = _to_int(e.get("other_block_id"))
+                if bid is None or other_bid is None:
+                    errors.append("swap_blocks requires numeric block_id and other_block_id")
+                    continue
+                swap_res = swap_blocks(app, bid, other_bid)
+                applied.append(swap_res.get("summary") or f"Swapped block #{bid} with block #{other_bid}")
 
-        elif action in ("cascade_subtasks", "cascade_from_block") and (tid or bid):
-            reschedule_task_blocks(app, tid, earliest=e.get("new_start") or e.get("earliest"))
-            applied.append(f"Rescheduled subtasks in sequential order for task #{tid}")
+            elif action in ("cascade_subtasks", "cascade_from_block"):
+                if not tid:
+                    errors.append("cascade requires a valid task_id")
+                    continue
+                reschedule_task_blocks(app, tid, earliest=e.get("new_start") or e.get("earliest"))
+                applied.append(f"Rescheduled subtasks in sequential order for task #{tid}")
 
-        elif action in ("realign_subtasks", "reorder_subtasks") and tid:
-            changed = realign_task_subtask_order(app, tid)
-            applied.append(f"Realigned {len(changed)} subtask block(s) in sequential order for task #{tid}")
+            elif action in ("realign_subtasks", "reorder_subtasks"):
+                if not tid:
+                    errors.append("realign_subtasks requires a valid task_id")
+                    continue
+                changed = realign_task_subtask_order(app, tid)
+                applied.append(f"Realigned {len(changed)} subtask block(s) in sequential order for task #{tid}")
+
+            else:
+                errors.append(f"Unsupported or incomplete edit action: {action}")
+        except Exception as exc:
+            errors.append(f"{action} failed: {exc}")
 
     t_row = app.db.one("SELECT id, title FROM tasks WHERE id=?", (last_tid,)) if last_tid else None
     if last_tid and trace and t_row:
@@ -570,14 +752,21 @@ def apply_task_edits(app, edits: list, reply: str = "", trace: list = None,
                 return m.group(0)
             reply = re.sub(rf"Task #{last_tid}\s*\(([^)]+)\)", _fix_task_mention, reply, flags=re.IGNORECASE)
 
-    msg = reply or ("; ".join(applied) if applied else "Task schedule updated")
-    app.toast(msg, "success")
+    if not applied and errors:
+        msg = "; ".join(errors)
+        app.toast(msg, "warning")
+    else:
+        msg = (reply or "; ".join(applied)) if applied else "No edits executed"
+        if errors:
+            msg = f"{msg} (warnings: {'; '.join(errors)})"
+        app.toast(msg, "warning" if errors else ("success" if applied else "info"))
     app.notify("tasks_changed", {"action": "edited", "id": last_tid, "reply": msg})
     app.notify("events_changed", {"action": "edited", "id": last_tid})
     return {
         "mode": "edit_existing",
         "reply": msg,
         "applied": applied,
+        "errors": errors,
         "task_id": last_tid,
         "task": get_task_full(app, last_tid) if last_tid else None
     }
@@ -611,11 +800,15 @@ def schedule_task(app, task_id: int) -> dict:
     target_cal = app.calendar_for(t["category"])
     app.cal.ensure(target_cal)
 
-    blocks = app.db.q("SELECT * FROM blocks WHERE task_id=? ORDER BY start", (task_id,))
+    blocks = app.db.q(
+        "SELECT * FROM blocks WHERE task_id=? AND status IN ('proposed', 'scheduled') ORDER BY start",
+        (task_id,)
+    )
     if not blocks:
         raise ValueError("No blocks to schedule")
 
-    created_events = 0
+    written_events = 0
+    failed_events = 0
     for b in blocks:
         notes = f"Planner Task #{task_id}: {t['title']}\n"
         if t.get("deadline"):
@@ -625,21 +818,31 @@ def schedule_task(app, task_id: int) -> dict:
         event_id = b.get("event_id") or ""
         try:
             if event_id:
-                ev = app.cal.update(event_id, title=b["title"], start=b["start"], end=b["end"],
-                                    calendar=target_cal, notes=notes)
+                app.cal.update(event_id, title=b["title"], start=b["start"], end=b["end"],
+                               calendar=target_cal, notes=notes)
             else:
                 ev = app.cal.create(calendar=target_cal, title=b["title"],
                                     start=b["start"], end=b["end"], notes=notes)
                 event_id = ev.get("id") or ""
-                app.db.update("blocks", b["id"], {"event_id": event_id})
-            created_events += 1
+            app.db.update("blocks", b["id"], {"event_id": event_id, "status": "scheduled"})
+            written_events += 1
         except Exception as e:
+            failed_events += 1
             app.toast(f"Error creating event for block #{b['id']}: {e}", "warning")
 
-    app.db.x("UPDATE blocks SET status='scheduled' WHERE task_id=?", (task_id,))
-    app.db.update("tasks", task_id, {"status": "scheduled", "updated_at": now_iso()})
-    app.toast(f"Scheduled #{task_id} '{t['title']}' ({created_events} calendar events written)", "success")
+    if written_events:
+        app.note_cal_write()
+    has_sched = bool(app.db.one("SELECT id FROM blocks WHERE task_id=? AND status='scheduled'", (task_id,)))
+    if has_sched:
+        app.db.update("tasks", task_id, {"status": "scheduled", "updated_at": now_iso()})
+    if failed_events and not written_events:
+        app.toast(f"Could not write calendar events for #{task_id} '{t['title']}'", "error")
+    elif failed_events:
+        app.toast(f"Partially scheduled #{task_id}: {written_events} ok, {failed_events} failed", "warning")
+    else:
+        app.toast(f"Scheduled #{task_id} '{t['title']}' ({written_events} calendar events written)", "success")
     app.notify("tasks_changed", {"action": "scheduled", "id": task_id})
+    app.notify("events_changed", {"action": "scheduled", "id": task_id})
     return get_task_full(app, task_id)
 
 
@@ -694,6 +897,7 @@ def _sync_block_event(app, block_row: dict, old_start: str = None) -> dict | Non
             new_eid = (ev or {}).get("id") or eid
             if new_eid and new_eid != event_id:
                 app.db.update("blocks", bid, {"event_id": new_eid})
+            app.note_cal_write()
             return ev
         except Exception:
             pass
@@ -710,6 +914,7 @@ def _sync_block_event(app, block_row: dict, old_start: str = None) -> dict | Non
             )
             new_eid = (ev or {}).get("id") or ""
             app.db.update("blocks", bid, {"event_id": new_eid, "status": "scheduled"})
+            app.note_cal_write()
             return ev
         except Exception as e:
             app.toast(f"Failed to sync calendar event for block #{bid}: {e}", "warning")
@@ -728,39 +933,40 @@ def realign_task_subtask_order(app, task_id: int) -> list:
         return []
 
     sub_by_id = {s["id"]: s for s in subs}
-    blocks = app.db.q("SELECT * FROM blocks WHERE task_id=? AND status!='removed' ORDER BY start, end, id", (int(task_id),))
+    blocks = app.db.q(
+        "SELECT * FROM blocks WHERE task_id=? AND status NOT IN ('done', 'removed') ORDER BY start, end, id",
+        (int(task_id),)
+    )
     if not blocks:
         return []
 
     todo_subs = [s for s in subs if s.get("status") != "done"]
     if not todo_subs:
-        todo_subs = list(subs)
+        return []
 
-    now_dt = datetime.now()
     active_blocks = []
     for b in blocks:
         sid = b.get("subtask_id")
         sub = sub_by_id.get(sid) if sid else None
-        if not sub:
-            b_title = (b.get("title") or "").lower()
-            for s in subs:
-                if s["title"] and s["title"].lower() in b_title:
-                    sub = s
-                    break
-        # Leave already-completed past blocks untouched
-        if sub and sub.get("status") == "done" and dt(b["end"]) <= now_dt:
-            continue
         active_blocks.append((b, sub))
 
-    if not active_blocks:
-        return []
-
-    # Build the ordered sequence of subtasks for active_blocks (which are already sorted chronologically by start, end, id)
-    valid_assigned = [sub for _, sub in active_blocks if sub is not None and sub.get("status") != "done"]
-    if len(valid_assigned) == len(active_blocks):
-        ordered_subs = sorted(valid_assigned, key=lambda s: (s.get("idx", 0), s["id"]))
-    else:
-        ordered_subs = [todo_subs[min(i, len(todo_subs) - 1)] for i in range(len(active_blocks))]
+    # Map chronological blocks to sequential todo subtasks by cumulative planned minutes
+    # so split subtasks keep N consecutive blocks attached to the same subtask.
+    ordered_subs = []
+    sub_idx = 0
+    rem_in_sub = int(todo_subs[0].get("minutes") or 60)
+    for idx_b, (b, _) in enumerate(active_blocks):
+        ordered_subs.append(todo_subs[sub_idx])
+        try:
+            b_dur = max(15, int((dt(b["end"]) - dt(b["start"])).total_seconds() // 60))
+        except Exception:
+            b_dur = rem_in_sub
+        rem_in_sub -= b_dur
+        blocks_left_after = len(active_blocks) - idx_b - 1
+        subs_left_after = len(todo_subs) - sub_idx - 1
+        if subs_left_after > 0 and (rem_in_sub <= 10 or blocks_left_after <= subs_left_after):
+            sub_idx += 1
+            rem_in_sub = int(todo_subs[sub_idx].get("minutes") or 60)
 
     task_title = (t.get("title") or t.get("input_text") or "Task").strip()
 
@@ -1050,6 +1256,7 @@ def remove_block(app, block_id: int) -> bool:
     if b.get("event_id"):
         try:
             app.cal.delete(b["event_id"])
+            app.note_cal_write()
         except Exception:
             pass
 
@@ -1071,7 +1278,14 @@ def complete_subtask(app, subtask_id: int, actual_minutes: int = None, done: boo
             "actual_minutes": None,
             "done_at": ""
         })
-        app.db.x("UPDATE blocks SET status='scheduled' WHERE subtask_id=? AND status='done'", (subtask_id,))
+        sub_blocks = app.db.q("SELECT * FROM blocks WHERE subtask_id=? AND status='done'", (subtask_id,))
+        is_task_sched = bool(task and task.get("status") == "scheduled")
+        for sb in sub_blocks:
+            target_b_status = "scheduled" if (sb.get("event_id") or is_task_sched) else "proposed"
+            app.db.update("blocks", sb["id"], {"status": target_b_status})
+            if target_b_status == "scheduled" and not sb.get("event_id"):
+                _sync_block_event(app, app.db.one("SELECT * FROM blocks WHERE id=?", (sb["id"],)))
+
         # Remove the calibration sample for this subtask when unchecked/reopened
         memory.remove_sample_by_ref(app.db, "task", f"subtask:{subtask_id}")
         if task and task.get("status") == "done":
@@ -1081,13 +1295,31 @@ def complete_subtask(app, subtask_id: int, actual_minutes: int = None, done: boo
         app.notify("events_changed", {"action": "subtask_reopened", "id": s["task_id"]})
         return get_task_full(app, s["task_id"])
 
-    logged_mins = int(actual_minutes) if actual_minutes else int(s["minutes"] or 30)
+    reported_mins = None
+    if actual_minutes is not None:
+        try:
+            m_val = int(actual_minutes)
+            if m_val > 0:
+                reported_mins = m_val
+        except (TypeError, ValueError):
+            reported_mins = None
+
     app.db.update("subtasks", subtask_id, {
         "status": "done",
-        "actual_minutes": logged_mins,
+        "actual_minutes": reported_mins,
         "done_at": now
     })
-    app.db.x("UPDATE blocks SET status='done' WHERE subtask_id=?", (subtask_id,))
+    now_dt = datetime.now()
+    for sb in app.db.q("SELECT * FROM blocks WHERE subtask_id=?", (subtask_id,)):
+        if sb.get("event_id"):
+            try:
+                if dt(sb["start"]) > now_dt:
+                    app.cal.delete(sb["event_id"])
+                    app.note_cal_write()
+                    app.db.update("blocks", sb["id"], {"event_id": ""})
+            except Exception:
+                pass
+        app.db.update("blocks", sb["id"], {"status": "done"})
 
     # Check if all subtasks are done
     all_subs = app.db.q("SELECT status FROM subtasks WHERE task_id=?", (s["task_id"],))
@@ -1095,11 +1327,13 @@ def complete_subtask(app, subtask_id: int, actual_minutes: int = None, done: boo
         app.db.update("tasks", s["task_id"], {"status": "done", "updated_at": now})
         app.db.x("UPDATE blocks SET status='done' WHERE task_id=? AND status='scheduled'", (s["task_id"],))
 
-    # Record or update single calibration sample for this subtask (upserts by ref)
-    if task:
-        memory.add_sample(app.db, "task", task["category"] or "thesis", s["minutes"], logged_mins,
+    # Record calibration sample only when the user actually reported duration > 0
+    if task and reported_mins is not None:
+        raw_est = int(s.get("raw_minutes") or s.get("minutes") or 30)
+        cat = task.get("category") or "general"
+        memory.add_sample(app.db, "task", cat, raw_est, reported_mins,
                           label=s["title"], ref=f"subtask:{subtask_id}")
-        app.toast(f"Subtask '{s['title']}' logged ({logged_mins}m) — calibration updated", "info")
+        app.toast(f"Subtask '{s['title']}' logged ({reported_mins}m) — calibration updated", "info")
 
     app.notify("tasks_changed", {"action": "subtask_done", "id": s["task_id"]})
     app.notify("events_changed", {"action": "subtask_done", "id": s["task_id"]})
@@ -1111,37 +1345,27 @@ def task_feedback(app, task_id: int, actual_minutes: int, note: str = "") -> dic
     t = app.db.one("SELECT * FROM tasks WHERE id=?", (task_id,))
     if not t:
         raise ValueError(f"Task #{task_id} not found")
+    try:
+        actual_val = int(actual_minutes)
+    except (TypeError, ValueError):
+        raise ValueError("actual_minutes must be a positive integer")
+    if actual_val <= 0:
+        raise ValueError("actual_minutes must be greater than 0")
 
-    est = t["estimate_minutes"] or 1
-    category = t["category"] or "thesis"
-    memory.add_sample(app.db, "task", category, est, actual_minutes, label=t["title"], ref=f"task:{task_id}")
+    subs = app.db.q("SELECT raw_minutes, minutes FROM subtasks WHERE task_id=?", (task_id,))
+    raw_est = sum(int(r.get("raw_minutes") or r.get("minutes") or 0) for r in subs) if subs else int(t.get("estimate_minutes") or 0)
+    if raw_est <= 0:
+        raise ValueError("Task has no positive estimate to calibrate against")
 
-    # Replace any previous feedback belief for this task instead of duplicating
-    prefix = f"Task '{t['title']}': took "
-    existing_beliefs = app.db.q(
-        "SELECT id, text FROM beliefs WHERE scope=? AND substr(text, 1, ?)=? ORDER BY id DESC",
-        (category, len(prefix), prefix)
-    )
-    if note:
-        new_text = f"Task '{t['title']}': took {actual_minutes}m (est {est}m). Note: {note}"
-        if existing_beliefs:
-            keep_bid = existing_beliefs[0]["id"]
-            memory.remember(app.db, category, new_text, replace_id=keep_bid)
-            for extra in existing_beliefs[1:]:
-                memory.forget(app.db, extra["id"])
-        else:
-            memory.remember(app.db, category, new_text)
-    elif existing_beliefs:
-        # Preserve existing note text if the user only corrected the minutes
-        old_text = existing_beliefs[0]["text"]
-        old_note = old_text.split("Note: ", 1)[1] if "Note: " in old_text else ""
-        if old_note:
-            new_text = f"Task '{t['title']}': took {actual_minutes}m (est {est}m). Note: {old_note}"
-            memory.remember(app.db, category, new_text, replace_id=existing_beliefs[0]["id"])
-        for extra in existing_beliefs[1:]:
-            memory.forget(app.db, extra["id"])
+    category = t["category"] or "general"
+    memory.add_sample(app.db, "task", category, raw_est, actual_val, label=t["title"], ref=f"task:{task_id}")
 
-    r = memory.ratio(app.db, "task", category)
+    # Store qualitative reflection note only if user wrote one; never spam numerical per-task facts into beliefs
+    clean_note = (note or "").strip()
+    if clean_note:
+        memory.remember(app.db, category, clean_note, source="user")
+
+    r = memory.effective_multiplier(app.db, category)
     app.toast(f"Recalibrated {category}: new multiplier is {r['ratio']}× ({r['n']} samples)", "success")
     app.notify("tasks_changed", {"action": "feedback", "id": task_id})
     return {"ok": True, "task_id": task_id, "new_ratio": r}
@@ -1169,6 +1393,7 @@ def rename_task(app, task_id: int, new_title: str) -> dict:
         if b.get("event_id"):
             try:
                 app.cal.update(b["event_id"], title=new_b_title)
+                app.note_cal_write()
             except Exception:
                 pass
 

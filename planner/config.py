@@ -8,7 +8,15 @@ from __future__ import annotations
 
 import json
 import os
+import threading
 from copy import deepcopy
+
+_SAVE_LOCK = threading.Lock()
+_ON_SAVE_HOOKS = []
+
+
+def register_on_save(fn):
+    _ON_SAVE_HOOKS.append(fn)
 
 APP_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 DATA_DIR = os.environ.get("PLANNER_DATA", os.path.join(APP_ROOT, "data"))
@@ -123,6 +131,38 @@ LLM_PRESETS = {
         "daily_budget": 50,
         "watch_budget": 12,
     },
+    "openai": {
+        "provider": "openai",
+        "base_url": "https://api.openai.com/v1",
+        "model": "gpt-4o-mini",
+        "api_key_env": "OPENAI_API_KEY",
+        "daily_budget": 500,
+        "watch_budget": 100,
+    },
+    "groq": {
+        "provider": "groq",
+        "base_url": "https://api.groq.com/openai/v1",
+        "model": "llama-3.3-70b-versatile",
+        "api_key_env": "GROQ_API_KEY",
+        "daily_budget": 1000,
+        "watch_budget": 200,
+    },
+    "ollama": {
+        "provider": "ollama",
+        "base_url": "http://localhost:11434/v1",
+        "model": "llama3.2",
+        "api_key_env": "",
+        "daily_budget": 5000,
+        "watch_budget": 1000,
+    },
+    "custom": {
+        "provider": "custom",
+        "base_url": "",
+        "model": "",
+        "api_key_env": "CUSTOM_API_KEY",
+        "daily_budget": 500,
+        "watch_budget": 100,
+    },
 }
 
 
@@ -150,16 +190,38 @@ def load(path: str = CONFIG_PATH) -> dict:
     return cfg
 
 
+def _diff(cfg: dict, defaults: dict) -> dict:
+    """Return only keys that differ from `defaults` so defaults are not frozen into config.json."""
+    out = {}
+    for k, v in (cfg or {}).items():
+        if k not in defaults:
+            out[k] = deepcopy(v)
+        elif isinstance(v, dict) and isinstance(defaults[k], dict):
+            sub = _diff(v, defaults[k])
+            if sub:
+                out[k] = sub
+        elif v != defaults[k]:
+            out[k] = deepcopy(v)
+    return out
+
+
 def save(cfg: dict, path: str = CONFIG_PATH) -> None:
     # Handle swapped arguments gracefully if invoked as save(path, cfg)
     if isinstance(cfg, (str, bytes, os.PathLike)) and isinstance(path, dict):
         cfg, path = path, str(cfg)
     path = str(path)
-    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(cfg, f, indent=2, ensure_ascii=False)
-    os.replace(tmp, path)
+    to_write = _diff(cfg, DEFAULTS) if isinstance(cfg, dict) else cfg
+    with _SAVE_LOCK:
+        os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(to_write, f, indent=2, ensure_ascii=False)
+        os.replace(tmp, path)
+    for fn in list(_ON_SAVE_HOOKS):
+        try:
+            fn()
+        except Exception:
+            pass
 
 
 def set_path(cfg: dict, dotted: str, value) -> dict:

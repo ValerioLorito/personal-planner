@@ -1,20 +1,28 @@
-import unittest
 import json
 import os
 import shutil
 import tempfile
 import threading
+import unittest
 from http.server import ThreadingHTTPServer
-from urllib.request import urlopen, Request
+from urllib.error import HTTPError
+from urllib.request import Request, urlopen
+
 from planner.app import App
+from planner.config import load
 from planner.web import PlannerHandler
+from tests.fake_cal import FakeCalendar
+
 
 class TestWebAPI(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.temp_dir = tempfile.mkdtemp()
         cls.db_path = os.path.join(cls.temp_dir, "test.db")
-        cls.app = App(db_path=cls.db_path)
+        cls.cal = FakeCalendar()
+        cfg = load()
+        cfg["llm"]["base_url"] = ""
+        cls.app = App(cfg=cfg, db_path=cls.db_path, cal=cls.cal)
         cls.port = 8999
         try:
             cls.server = ThreadingHTTPServer(("127.0.0.1", cls.port), PlannerHandler)
@@ -36,51 +44,77 @@ class TestWebAPI(unittest.TestCase):
         cls.app.db.close()
         shutil.rmtree(cls.temp_dir)
 
-    def test_get_state(self):
+    def _skip_if_no_socket(self):
         if not getattr(self, "socket_available", False):
             self.skipTest("Local socket connection restricted by sandbox")
+
+    def test_get_state_and_security_headers(self):
+        self._skip_if_no_socket()
         try:
             with urlopen(f"http://127.0.0.1:{self.port}/api/state") as resp:
                 self.assertEqual(resp.status, 200)
+                self.assertIsNone(resp.headers.get("Access-Control-Allow-Origin"))
                 data = json.loads(resp.read().decode())
-                self.assertIn("tasks", data)
-                self.assertIn("habits", data)
-                self.assertIn("categories", data)
-                self.assertIn("llm_budget", data)
+                for key in ("tasks", "habits", "categories", "llm_budget"):
+                    self.assertIn(key, data)
         except (PermissionError, OSError):
             self.skipTest("Local socket connection restricted by sandbox")
 
-    def test_create_habit_and_checkin(self):
-        if not getattr(self, "socket_available", False):
-            self.skipTest("Local socket connection restricted by sandbox")
+    def test_rejects_cross_origin_and_malformed_json(self):
+        self._skip_if_no_socket()
         try:
-            # Create habit
-            req = Request(f"http://127.0.0.1:{self.port}/api/habits",
-                          data=json.dumps({"name": "Reading", "days": [0,1,2,3,4], "start": "08:30", "minutes": 30}).encode(),
-                          headers={"Content-Type": "application/json"})
+            # Cross-origin write must return 403
+            req = Request(
+                f"http://127.0.0.1:{self.port}/api/beliefs",
+                data=json.dumps({"scope": "global", "text": "x"}).encode(),
+                headers={"Content-Type": "application/json", "Origin": "https://evil.example"},
+            )
+            with self.assertRaises(HTTPError) as ctx:
+                urlopen(req)
+            self.assertEqual(ctx.exception.code, 403)
+
+            # Malformed JSON must return 400
+            req2 = Request(
+                f"http://127.0.0.1:{self.port}/api/beliefs",
+                data=b"{bad json",
+                headers={"Content-Type": "application/json"},
+            )
+            with self.assertRaises(HTTPError) as ctx2:
+                urlopen(req2)
+            self.assertEqual(ctx2.exception.code, 400)
+        except (PermissionError, OSError):
+            self.skipTest("Local socket connection restricted by sandbox")
+
+    def test_create_habit_and_checkin_hermetic(self):
+        self._skip_if_no_socket()
+        try:
+            req = Request(
+                f"http://127.0.0.1:{self.port}/api/habits",
+                data=json.dumps({"name": "Reading", "days": [0, 1, 2, 3, 4], "start": "08:30", "minutes": 30}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
             with urlopen(req) as resp:
                 self.assertEqual(resp.status, 200)
                 data = json.loads(resp.read().decode())
                 self.assertTrue(data.get("ok"))
                 hid = data["habit"]["id"]
 
-            # Checkin
-            req = Request(f"http://127.0.0.1:{self.port}/api/habits/{hid}/checkin",
-                          data=json.dumps({"status": "done", "actual_minutes": 25}).encode(),
-                          headers={"Content-Type": "application/json"})
+            req = Request(
+                f"http://127.0.0.1:{self.port}/api/habits/{hid}/checkin",
+                data=json.dumps({"status": "done", "actual_minutes": 25}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
             with urlopen(req) as resp:
                 self.assertEqual(resp.status, 200)
-                data = json.loads(resp.read().decode())
-                self.assertTrue(data.get("ok"))
+                self.assertTrue(json.loads(resp.read().decode()).get("ok"))
 
-            # Delete habit
             req = Request(f"http://127.0.0.1:{self.port}/api/habits/{hid}", method="DELETE")
             with urlopen(req) as resp:
                 self.assertEqual(resp.status, 200)
-                data = json.loads(resp.read().decode())
-                self.assertTrue(data.get("ok"))
+                self.assertTrue(json.loads(resp.read().decode()).get("ok"))
         except (PermissionError, OSError):
             self.skipTest("Local socket connection restricted by sandbox")
+
 
 if __name__ == "__main__":
     unittest.main()

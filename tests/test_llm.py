@@ -2,10 +2,12 @@
 test_llm.py — unit tests for LLM client configuration, presets, and repair logic.
 """
 import os
+import tempfile
 import unittest
+from unittest.mock import patch
 from planner.config import LLM_PRESETS, apply_preset, DEFAULTS
 from planner.db import DB
-from planner.llm import LLM, extract_json, _try_repair_truncated_json
+from planner.llm import LLM, extract_json, _try_repair_truncated_json, mask_api_key, load_provider_keys, save_provider_key
 
 
 class TestLLM(unittest.TestCase):
@@ -73,6 +75,41 @@ class TestLLM(unittest.TestCase):
         text = 'Here is the plan:\n```json\n{"category": "thesis", "subtasks": []}\n```'
         extracted = extract_json(text)
         self.assertEqual(extracted.get("category"), "thesis")
+
+    def test_mask_api_key(self):
+        self.assertEqual(mask_api_key(""), "")
+        self.assertEqual(mask_api_key(None), "")
+        self.assertEqual(mask_api_key("12345"), "••••••••")
+        self.assertEqual(mask_api_key("sk-or-v1-abcdef123456"), "sk-or-••••3456")
+
+    def test_multi_provider_keys_save_load(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            with patch("planner.llm.DATA_DIR", tmpdir):
+                # Initially empty
+                self.assertEqual(load_provider_keys(), {})
+
+                # Save Gemini key
+                save_provider_key("gemini", "AIzaSyTestGemini123", active=True)
+                keys = load_provider_keys()
+                self.assertEqual(keys.get("gemini"), "AIzaSyTestGemini123")
+
+                # Save OpenRouter key
+                save_provider_key("openrouter", "sk-or-v1-testkey456")
+                keys = load_provider_keys()
+                self.assertEqual(keys.get("gemini"), "AIzaSyTestGemini123")
+                self.assertEqual(keys.get("openrouter"), "sk-or-v1-testkey456")
+
+                # Check LLM client retrieves correct key per provider
+                cfg = {"llm": {"provider": "openrouter", "model": "test", "base_url": "https://openrouter.ai/api/v1"}}
+                llm = LLM(cfg, self.db)
+                self.assertEqual(llm.api_key("openrouter"), "sk-or-v1-testkey456")
+                self.assertEqual(llm.api_key("gemini"), "AIzaSyTestGemini123")
+
+                # Clear openrouter key
+                save_provider_key("openrouter", "")
+                keys = load_provider_keys()
+                self.assertNotIn("openrouter", keys)
+                self.assertEqual(keys.get("gemini"), "AIzaSyTestGemini123")
 
 
 if __name__ == "__main__":

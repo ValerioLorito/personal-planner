@@ -19,6 +19,14 @@ from .app import App
 from .config import UI_DIR, expand
 
 
+class _BadRequestError(ValueError):
+    pass
+
+
+class _ForbiddenError(PermissionError):
+    pass
+
+
 class PlannerHandler(SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=UI_DIR, **kwargs)
@@ -35,75 +43,91 @@ class PlannerHandler(SimpleHTTPRequestHandler):
     def do_GET(self):
         url = urlparse(self.path)
         path = url.path.rstrip("/")
-        if path == "" or path == "/index.html":
+        try:
+            if path == "" or path == "/index.html":
+                return super().do_GET()
+            if path == "/api/stream":
+                return self._handle_sse()
+            if path == "/api/state":
+                return self._send_json(self._get_state())
+            if path == "/api/tasks":
+                tasks = [tasks_mgr.get_task_full(self.app, r["id"])
+                         for r in self.app.db.q("SELECT id FROM tasks ORDER BY id DESC")]
+                return self._send_json({"tasks": [t for t in tasks if t]})
+            if re.match(r"^/api/tasks/\d+$", path):
+                tid = int(path.split("/")[-1])
+                t = tasks_mgr.get_task_full(self.app, tid)
+                return self._send_json(t) if t else self._send_error(404, "Task not found")
+            if path == "/api/habits":
+                habits = self.app.db.q("SELECT * FROM habits WHERE status='active' ORDER BY start, name")
+                for h in habits:
+                    h["days"] = json.loads(h.get("days_json") or "[]")
+                logs = self.app.db.q("SELECT * FROM habit_logs ORDER BY date DESC LIMIT 40")
+                return self._send_json({"habits": habits, "logs": logs})
+            if path == "/api/proposals":
+                return self._send_json({"proposals": proposals_mgr.list_proposals(self.app)})
+            if path == "/api/beliefs":
+                return self._send_json({"beliefs": self.app.db.q("SELECT * FROM beliefs ORDER BY updated_at DESC, id DESC")})
+            if path == "/api/calibration":
+                cats = [c["id"] for c in self.app.categories()]
+                cat_ratios = {c: memory.ratio(self.app.db, "task", c) for c in cats}
+                eff = {c: memory.effective_multiplier(self.app.db, c) for c in cats}
+                return self._send_json({
+                    "overall": memory.ratio(self.app.db, "task"),
+                    "categories": cat_ratios,
+                    "effective": eff,
+                    "habits": memory.ratio(self.app.db, "habit"),
+                    "recent_samples": self.app.db.q("SELECT * FROM samples ORDER BY id DESC LIMIT 20")
+                })
+            if path == "/api/calendar/status":
+                return self._send_json({"auth": self.app.cal.status(), "calendars": self.app.cal.calendars()})
+            if path == "/api/config/llm":
+                from .config import LLM_PRESETS
+                from .llm import mask_api_key
+                b = self.app.llm.budget()
+                keys_status = {}
+                for p in LLM_PRESETS.keys():
+                    k_val = self.app.llm.api_key(p)
+                    keys_status[p] = {
+                        "has_key": bool(k_val) or p == "ollama",
+                        "masked": mask_api_key(k_val) if k_val else ("Local Server (No Key)" if p == "ollama" else ""),
+                    }
+                return self._send_json({
+                    "provider": b["provider"],
+                    "model": b["model"],
+                    "base_url": b["base_url"],
+                    "has_key": b["has_key"],
+                    "limit": b["limit"],
+                    "used": b["used"],
+                    "presets": LLM_PRESETS,
+                    "keys_status": keys_status,
+                })
+            if path == "/api/config/workspace":
+                return self._send_json({
+                    "sources": sources.get_configured_sources(self.app.cfg),
+                    "categories": self.app.categories(),
+                    "calendars": self.app.cfg["calendars"],
+                    "calendars_list": self.app.cal.calendars(),
+                    "work": self.app.cfg["work"],
+                })
             return super().do_GET()
-        if path == "/api/stream":
-            return self._handle_sse()
-        if path == "/api/state":
-            return self._send_json(self._get_state())
-        if path == "/api/tasks":
-            tasks = [tasks_mgr.get_task_full(self.app, r["id"])
-                     for r in self.app.db.q("SELECT id FROM tasks ORDER BY id DESC")]
-            return self._send_json({"tasks": [t for t in tasks if t]})
-        if re.match(r"^/api/tasks/\d+$", path):
-            tid = int(path.split("/")[-1])
-            t = tasks_mgr.get_task_full(self.app, tid)
-            return self._send_json(t) if t else self._send_error(404, "Task not found")
-        if path == "/api/habits":
-            habits = self.app.db.q("SELECT * FROM habits WHERE status='active' ORDER BY start, name")
-            for h in habits:
-                h["days"] = json.loads(h.get("days_json") or "[]")
-            logs = self.app.db.q("SELECT * FROM habit_logs ORDER BY date DESC LIMIT 40")
-            return self._send_json({"habits": habits, "logs": logs})
-        if path == "/api/proposals":
-            return self._send_json({"proposals": proposals_mgr.list_proposals(self.app)})
-        if path == "/api/beliefs":
-            return self._send_json({"beliefs": self.app.db.q("SELECT * FROM beliefs ORDER BY id")})
-        if path == "/api/calibration":
-            cats = [c["id"] for c in self.app.categories()]
-            cat_ratios = {c: memory.ratio(self.app.db, "task", c) for c in cats}
-            return self._send_json({
-                "overall": memory.ratio(self.app.db, "task"),
-                "categories": cat_ratios,
-                "habits": memory.ratio(self.app.db, "habit"),
-                "recent_samples": self.app.db.q("SELECT * FROM samples ORDER BY id DESC LIMIT 20")
-            })
-        if path == "/api/calendar/status":
-            return self._send_json({"auth": self.app.cal.status(), "calendars": self.app.cal.calendars()})
-        if path == "/api/config/llm":
-            from .config import LLM_PRESETS
-            b = self.app.llm.budget()
-            return self._send_json({
-                "provider": b["provider"],
-                "model": b["model"],
-                "base_url": b["base_url"],
-                "has_key": b["has_key"],
-                "limit": b["limit"],
-                "used": b["used"],
-                "presets": LLM_PRESETS
-            })
-        if path == "/api/config/workspace":
-            return self._send_json({
-                "sources": sources.get_configured_sources(self.app.cfg),
-                "categories": self.app.categories(),
-                "calendars": self.app.cfg["calendars"],
-                "calendars_list": self.app.cal.calendars(),
-                "work": self.app.cfg["work"],
-            })
-        return super().do_GET()
+        except Exception as e:
+            return self._handle_error(e)
 
     def do_POST(self):
         url = urlparse(self.path)
         path = url.path.rstrip("/")
-        body = self._read_json_body()
 
         try:
+            self._check_same_origin()
+            body = self._read_json_body()
+
             # Task operations
             if path == "/api/tasks":
-                input_text = body.get("input_text", "").strip()
+                input_text = str(body.get("input_text") or "").strip()
                 if not input_text:
                     return self._send_error(400, "input_text is required")
-                category = body.get("category", "")
+                category = str(body.get("category") or "")
                 target_task_id = int(body["task_id"]) if body.get("task_id") else None
                 # Run planning / editing in background thread, trace streamed via SSE
                 def run_plan():
@@ -117,7 +141,7 @@ class PlannerHandler(SimpleHTTPRequestHandler):
             m = re.match(r"^/api/tasks/(\d+)/deadline$", path)
             if m:
                 tid = int(m.group(1))
-                dl = body.get("deadline", "").strip()
+                dl = str(body.get("deadline") or "").strip()
                 replan = bool(body.get("replan", False))
                 res = tasks_mgr.update_task_deadline(self.app, tid, dl, replan=replan)
                 return self._send_json({"ok": True, "task": res})
@@ -131,28 +155,21 @@ class PlannerHandler(SimpleHTTPRequestHandler):
             m = re.match(r"^/api/tasks/(\d+)/rename$", path)
             if m:
                 tid = int(m.group(1))
-                new_title = body.get("title", "").strip()
+                new_title = str(body.get("title") or "").strip()
                 res = tasks_mgr.rename_task(self.app, tid, new_title)
                 return self._send_json({"ok": True, "task": res})
 
             m = re.match(r"^/api/tasks/(\d+)/move_block$", path)
             if m:
+                tid = int(m.group(1))
                 bid = int(body["block_id"])
+                b_row = self.app.db.one("SELECT task_id FROM blocks WHERE id=?", (bid,))
+                if not b_row:
+                    raise ValueError(f"Block #{bid} not found")
+                if b_row["task_id"] != tid:
+                    raise _BadRequestError(f"Block #{bid} does not belong to Task #{tid}")
                 res = tasks_mgr.move_block(self.app, bid, body["new_start"], body["new_end"])
                 return self._send_json({"ok": True, "block": res})
-
-            m = re.match(r"^/api/tasks/(\d+)/cascade_block$", path)
-            if m or path == "/api/calendar/blocks/cascade":
-                tid = int(m.group(1)) if m else (int(body["task_id"]) if body.get("task_id") else None)
-                bid = body.get("block_id")
-                res = tasks_mgr.cascade_task_from_block(
-                    self.app,
-                    task_id=tid,
-                    block_id=bid,
-                    earliest_start=body.get("earliest_start"),
-                    event_id=body.get("event_id")
-                )
-                return self._send_json(res)
 
             m = re.match(r"^/api/tasks/(\d+)/realign_subtasks$", path)
             if m:
@@ -171,7 +188,13 @@ class PlannerHandler(SimpleHTTPRequestHandler):
 
             m = re.match(r"^/api/tasks/(\d+)/subtasks/(\d+)/(done|toggle)$", path)
             if m:
+                tid = int(m.group(1))
                 sid = int(m.group(2))
+                s_row = self.app.db.one("SELECT task_id FROM subtasks WHERE id=?", (sid,))
+                if not s_row:
+                    raise ValueError(f"Subtask #{sid} not found")
+                if s_row["task_id"] != tid:
+                    raise _BadRequestError(f"Subtask #{sid} does not belong to Task #{tid}")
                 mins = int(body.get("actual_minutes", 0)) if body.get("actual_minutes") else None
                 done_flag = body.get("done", True) is not False
                 res = tasks_mgr.complete_subtask(self.app, sid, mins, done=done_flag)
@@ -206,18 +229,17 @@ class PlannerHandler(SimpleHTTPRequestHandler):
             if m:
                 tid = int(m.group(1))
                 mins = int(body.get("actual_minutes", 0))
-                note = body.get("note", "")
+                note = str(body.get("note") or "")
                 res = tasks_mgr.task_feedback(self.app, tid, mins, note)
                 return self._send_json(res)
 
             # Habit operations
             if path == "/api/habits/chat":
-                msg = body.get("message", "").strip()
+                msg = str(body.get("message") or "").strip()
                 if not msg:
                     return self._send_error(400, "message is required")
                 from .agents import habit_agent
                 plan, trace = habit_agent.run_habit_chat(self.app, msg)
-                # Apply any actions the agent decided to execute
                 reply_data = plan.get("reply", "Understood.")
                 actions_taken = []
                 for a in plan.get("actions", []):
@@ -239,6 +261,16 @@ class PlannerHandler(SimpleHTTPRequestHandler):
                             clean_fields = {k: v for k, v in a.items() if k not in ("type", "habit_id") and v is not None}
                             h = habits_mgr.update_habit(self.app, int(hid), **clean_fields)
                             actions_taken.append(f"Updated habit '{h['name']}'")
+                    elif atype == "recalibrate":
+                        hid = a.get("habit_id")
+                        if not hid and a.get("name"):
+                            row = self.app.db.one("SELECT id FROM habits WHERE lower(name)=lower(?) AND status='active'",
+                                                  (a["name"].strip(),))
+                            if row:
+                                hid = row["id"]
+                        if hid and a.get("minutes"):
+                            h = habits_mgr.update_habit(self.app, int(hid), minutes=int(a["minutes"]))
+                            actions_taken.append(f"Recalibrated '{h['name']}' to {h['minutes']}m")
                     elif atype == "delete_habit":
                         hid = a.get("habit_id")
                         hname = (a.get("name") or "").strip()
@@ -255,13 +287,23 @@ class PlannerHandler(SimpleHTTPRequestHandler):
                     elif atype == "resync":
                         habits_mgr.resync_habits(self.app)
                         actions_taken.append("Resynced habits with calendar")
+                existing_habit_beliefs = {
+                    b["text"].strip().lower()
+                    for b in memory.beliefs(self.app.db, ["habits"], limit=30)
+                }
                 for b_txt in plan.get("learned_beliefs") or []:
-                    if isinstance(b_txt, str) and b_txt.strip():
-                        memory.remember(self.app.db, "habits", b_txt.strip())
+                    if isinstance(b_txt, str):
+                        clean_b = b_txt.strip()
+                        if clean_b and clean_b.lower() not in existing_habit_beliefs:
+                            memory.remember(self.app.db, "habits", clean_b, valid_scopes={"habits", "global"})
+                            existing_habit_beliefs.add(clean_b.lower())
                 return self._send_json({"reply": reply_data, "actions_taken": actions_taken, "trace": trace})
 
             if path == "/api/habits":
-                h = habits_mgr.create_habit(self.app, body["name"], body.get("days", []),
+                h_name = str(body.get("name") or "").strip()
+                if not h_name:
+                    raise _BadRequestError("Habit name is required")
+                h = habits_mgr.create_habit(self.app, h_name, body.get("days", []),
                                             body.get("start", "08:00"), body.get("minutes", 30), body.get("notes", ""))
                 return self._send_json({"ok": True, "habit": h})
 
@@ -368,7 +410,7 @@ class PlannerHandler(SimpleHTTPRequestHandler):
                     end=new_end,
                     **extra_fields
                 )
-                self.app.db.x("UPDATE blocks SET title=? WHERE event_id=?", (new_title, eid))
+                self.app.note_cal_write()
                 affected_task_id = None
                 if body.get("block_id"):
                     bid_int = int(body["block_id"])
@@ -379,18 +421,22 @@ class PlannerHandler(SimpleHTTPRequestHandler):
                     b_row = self.app.db.one("SELECT task_id FROM blocks WHERE id=?", (bid_int,))
                     if b_row:
                         affected_task_id = b_row["task_id"]
-                elif new_start and new_end:
-                    self.app.db.x("UPDATE blocks SET start=?, end=?, pinned=1 WHERE event_id=?",
-                                  (new_start[:16], new_end[:16], eid))
-                    b_row = self.app.db.one("SELECT task_id FROM blocks WHERE event_id=?", (eid,))
-                    if b_row:
-                        affected_task_id = b_row["task_id"]
+                else:
+                    if span == "all":
+                        self.app.db.x("UPDATE blocks SET title=? WHERE event_id=?", (new_title, eid))
+                    if new_start and new_end:
+                        self.app.db.x("UPDATE blocks SET title=?, start=?, end=?, pinned=1 WHERE event_id=?",
+                                      (new_title, new_start[:16], new_end[:16], eid))
+                        b_row = self.app.db.one("SELECT task_id FROM blocks WHERE event_id=?", (eid,))
+                        if b_row:
+                            affected_task_id = b_row["task_id"]
                 realigned = []
                 if affected_task_id and new_start and new_end:
                     realigned = tasks_mgr.realign_task_subtask_order(self.app, affected_task_id)
-                self.app.db.x("UPDATE habits SET name=? WHERE series_id=?", (new_title, eid))
-                if body.get("habit_id"):
-                    self.app.db.x("UPDATE habits SET name=? WHERE id=?", (new_title, int(body["habit_id"])))
+                if span == "all":
+                    self.app.db.x("UPDATE habits SET name=? WHERE series_id=?", (new_title, eid))
+                    if body.get("habit_id"):
+                        self.app.db.x("UPDATE habits SET name=? WHERE id=?", (new_title, int(body["habit_id"])))
                 self.app.notify("events_changed", {"action": "updated", "id": eid, "realigned": len(realigned)})
                 self.app.notify("tasks_changed", {"action": "event_updated", "id": eid, "realigned": len(realigned)})
                 return self._send_json({"ok": True, "event": ev, "realigned": realigned})
@@ -412,6 +458,7 @@ class PlannerHandler(SimpleHTTPRequestHandler):
                     start=body["new_start"],
                     end=body["new_end"]
                 )
+                self.app.note_cal_write()
                 self.app.notify("events_changed", {"action": "moved", "id": eid})
                 return self._send_json({"ok": True, "event": ev})
 
@@ -429,47 +476,77 @@ class PlannerHandler(SimpleHTTPRequestHandler):
 
             # Beliefs
             if path == "/api/beliefs":
-                if body.get("id"):
-                    memory.forget(self.app.db, int(body["id"]))
-                bid = memory.remember(self.app.db, body.get("scope", "global"), body.get("text", ""))
+                valid_scopes = {"global", "habits", "general"} | {c["id"] for c in self.app.categories()}
+                scope = str(body.get("scope") or "global").strip()
+                text = str(body.get("text") or "").strip()
+                if not text:
+                    raise _BadRequestError("Belief text is required")
+                rep_id = int(body["id"]) if body.get("id") else None
+                bid = memory.remember(self.app.db, scope, text, replace_id=rep_id,
+                                      source="user", valid_scopes=valid_scopes)
                 self.app.notify("state_changed", {"action": "belief_saved", "id": bid})
                 return self._send_json({"ok": True, "id": bid})
 
             # LLM Config & Test
             if path == "/api/config/llm":
-                from .config import LLM_PRESETS, apply_preset, save, DATA_DIR
-                provider = body.get("provider", "").strip()
-                model = body.get("model", "").strip()
-                key = body.get("key", "").strip()
-                base_url = body.get("base_url", "").strip()
+                from .config import LLM_PRESETS, apply_preset, save
+                from .llm import save_provider_key, mask_api_key
+                provider = str(body.get("provider") or "").strip().lower()
+                model = str(body.get("model") or "").strip()
+                key = str(body.get("key") or "").strip()
+                base_url = str(body.get("base_url") or "").strip()
+                keys_map = body.get("keys", {})
+                clear_key_for = str(body.get("clear_key_for") or "").strip().lower()
+
+                if isinstance(keys_map, dict):
+                    for p_name, p_key in keys_map.items():
+                        save_provider_key(p_name, p_key, active=(p_name == provider))
+
+                if clear_key_for:
+                    save_provider_key(clear_key_for, "", active=(clear_key_for == provider))
 
                 if provider in LLM_PRESETS:
                     apply_preset(self.app.cfg, provider)
+                elif provider:
+                    self.app.cfg.setdefault("llm", {})["provider"] = provider
+
                 if model:
                     self.app.cfg["llm"]["model"] = model
                 if base_url:
                     self.app.cfg["llm"]["base_url"] = base_url
+
                 if key:
-                    key_path = os.path.join(DATA_DIR, "llm_key")
-                    os.makedirs(os.path.dirname(key_path), exist_ok=True)
-                    with open(key_path, "w", encoding="utf-8") as f:
-                        f.write(key)
+                    save_provider_key(provider, key, active=True)
+                elif clear_key_for == provider:
+                    save_provider_key(provider, "", active=True)
+
                 save(self.app.cfg)
                 test_res = None
                 if body.get("test", True) and self.app.llm.ready():
                     test_res = self.app.llm.test_connection()
+
+                keys_status = {}
+                for p in LLM_PRESETS.keys():
+                    k_val = self.app.llm.api_key(p)
+                    keys_status[p] = {
+                        "has_key": bool(k_val) or p == "ollama",
+                        "masked": mask_api_key(k_val) if k_val else ("Local Server (No Key)" if p == "ollama" else ""),
+                    }
+
                 return self._send_json({
                     "ok": True,
                     "budget": self.app.llm.budget(),
-                    "test": test_res
+                    "test": test_res,
+                    "keys_status": keys_status,
                 })
 
             # Native macOS Folder Picker & Folder Inspection
             if path == "/api/config/pick_folder":
                 import subprocess
-                prompt = str(body.get("prompt") or "Select a folder for Planner file analysis:").replace('"', '\\"')
-                script = f'POSIX path of (choose folder with prompt "{prompt}")'
-                proc = subprocess.run(["/usr/bin/osascript", "-e", script], capture_output=True, text=True, timeout=120)
+                prompt = str(body.get("prompt") or "Select a folder for Planner file analysis:")[:160]
+                script = 'on run argv\nreturn POSIX path of (choose folder with prompt (item 1 of argv))\nend run'
+                proc = subprocess.run(["/usr/bin/osascript", "-", prompt],
+                                      input=script, capture_output=True, text=True, timeout=120)
                 if proc.returncode != 0:
                     return self._send_json({"ok": False, "cancelled": True})
                 raw_path = (proc.stdout or "").strip().rstrip("/")
@@ -621,12 +698,14 @@ class PlannerHandler(SimpleHTTPRequestHandler):
             return self._send_error(404, "Endpoint not found")
 
         except Exception as e:
-            return self._send_error(500, str(e))
+            return self._handle_error(e)
 
     def do_DELETE(self):
         url = urlparse(self.path)
         path = url.path.rstrip("/")
         try:
+            self._check_same_origin()
+
             m = re.match(r"^/api/tasks/(\d+)$", path)
             if m:
                 tid = int(m.group(1))
@@ -635,7 +714,11 @@ class PlannerHandler(SimpleHTTPRequestHandler):
 
             m = re.match(r"^/api/tasks/(\d+)/blocks/(\d+)$", path)
             if m:
+                tid = int(m.group(1))
                 bid = int(m.group(2))
+                b_row = self.app.db.one("SELECT task_id FROM blocks WHERE id=?", (bid,))
+                if b_row and b_row["task_id"] != tid:
+                    raise _BadRequestError(f"Block #{bid} does not belong to Task #{tid}")
                 ok = tasks_mgr.remove_block(self.app, bid)
                 return self._send_json({"ok": ok})
 
@@ -649,6 +732,7 @@ class PlannerHandler(SimpleHTTPRequestHandler):
             if m:
                 bid = int(m.group(1))
                 memory.forget(self.app.db, bid)
+                self.app.notify("state_changed", {"action": "belief_deleted", "id": bid})
                 return self._send_json({"ok": True})
 
             m = re.match(r"^/api/samples/(\d+)$", path)
@@ -673,7 +757,7 @@ class PlannerHandler(SimpleHTTPRequestHandler):
 
             return self._send_error(404, "Endpoint not found")
         except Exception as e:
-            return self._send_error(500, str(e))
+            return self._handle_error(e)
 
     def _handle_calendar_event_delete(self, eid: str, span: str = "this", occ: str = None,
                                       item_id: str = None, ext_id: str = None, start: str = None,
@@ -688,6 +772,7 @@ class PlannerHandler(SimpleHTTPRequestHandler):
             if eid:
                 try:
                     self.app.cal.delete(eid, occurrence=occ, span=span, item_id=item_id, ext_id=ext_id, start=start)
+                    self.app.note_cal_write()
                 except Exception:
                     pass
             self.app.notify("events_changed", {"action": "deleted", "id": eid})
@@ -699,6 +784,7 @@ class PlannerHandler(SimpleHTTPRequestHandler):
                 tasks_mgr.remove_block(self.app, b["id"])
             try:
                 self.app.cal.delete(eid, occurrence=occ, span=span, item_id=item_id, ext_id=ext_id, start=start)
+                self.app.note_cal_write()
             except Exception:
                 pass
             self.app.notify("events_changed", {"action": "deleted", "id": eid})
@@ -722,6 +808,7 @@ class PlannerHandler(SimpleHTTPRequestHandler):
                     habits_mgr.delete_habit(self.app, hid)
                 try:
                     self.app.cal.delete(eid, occurrence=occ, span="all", item_id=item_id, ext_id=ext_id, start=start)
+                    self.app.note_cal_write()
                 except Exception:
                     pass
                 self.app.notify("events_changed", {"action": "deleted", "id": eid})
@@ -732,26 +819,59 @@ class PlannerHandler(SimpleHTTPRequestHandler):
                                  item_id=item_id, ext_id=ext_id, start=start)
         if not ok:
             return self._send_error(404, "Event could not be found in Apple Calendar (it may have already been removed).")
+        self.app.note_cal_write()
         self.app.notify("events_changed", {"action": "deleted", "id": eid})
         return self._send_json({"ok": True})
 
     # ---- helpers ----
+    def _check_same_origin(self):
+        origin = (self.headers.get("Origin") or "").strip()
+        host = (self.headers.get("Host") or "").strip().lower()
+        allowed_hosts = {"127.0.0.1", "localhost", "[::1]"}
+        if host:
+            host_only = host.rsplit(":", 1)[0] if not host.startswith("[") else host.split("]")[0] + "]"
+            if host_only not in allowed_hosts:
+                raise _ForbiddenError("Forbidden Host header")
+        if origin:
+            parsed = urlparse(origin)
+            o_host = (parsed.hostname or "").lower()
+            o_netloc = (parsed.netloc or "").lower()
+            if o_host not in {"127.0.0.1", "localhost", "::1"} or (host and o_netloc and o_netloc != host):
+                raise _ForbiddenError("Cross-origin write request rejected")
+
+    def _handle_error(self, e: Exception):
+        if isinstance(e, _ForbiddenError):
+            return self._send_error(403, str(e))
+        if isinstance(e, (_BadRequestError, KeyError, json.JSONDecodeError)):
+            return self._send_error(400, str(e))
+        if isinstance(e, ValueError):
+            code = 404 if "not found" in str(e).lower() else 400
+            return self._send_error(code, str(e))
+        return self._send_error(500, str(e))
+
     def _read_json_body(self) -> dict:
-        try:
-            length = int(self.headers.get("Content-Length", 0))
-            if length <= 0:
-                return {}
-            raw = self.rfile.read(length).decode("utf-8")
-            return json.loads(raw) if raw else {}
-        except Exception:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length <= 0:
             return {}
+        ctype = (self.headers.get("Content-Type") or "").lower()
+        if ctype and "application/json" not in ctype and "text/plain" not in ctype:
+            raise _BadRequestError("Content-Type must be application/json")
+        raw = self.rfile.read(length).decode("utf-8", errors="replace")
+        if not raw.strip():
+            return {}
+        try:
+            obj = json.loads(raw)
+        except json.JSONDecodeError as exc:
+            raise _BadRequestError(f"Malformed JSON body: {exc}")
+        if not isinstance(obj, dict):
+            raise _BadRequestError("JSON body must be an object")
+        return obj
 
     def _send_json(self, obj: dict, code: int = 200):
         body = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         self.send_response(code)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
         self.wfile.write(body)
 
@@ -767,7 +887,7 @@ class PlannerHandler(SimpleHTTPRequestHandler):
             h["days"] = json.loads(h.get("days_json") or "[]")
         habit_logs = self.app.db.q("SELECT * FROM habit_logs ORDER BY date DESC LIMIT 30")
         proposals = proposals_mgr.list_proposals(self.app)
-        beliefs = self.app.db.q("SELECT * FROM beliefs ORDER BY id")
+        beliefs = self.app.db.q("SELECT * FROM beliefs ORDER BY updated_at DESC, id DESC")
         events = self.app.events(max_age=15)
 
         return {
@@ -795,7 +915,6 @@ class PlannerHandler(SimpleHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.send_header("Cache-Control", "no-cache")
         self.send_header("Connection", "keep-alive")
-        self.send_header("Access-Control-Allow-Origin", "*")
         self.end_headers()
 
         sub = self.app.bus.subscribe()

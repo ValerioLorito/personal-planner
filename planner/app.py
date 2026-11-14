@@ -17,15 +17,20 @@ from .llm import LLM
 
 
 class App:
-    def __init__(self, cfg: dict = None, db_path: str = config.DB_PATH):
+    def __init__(self, cfg: dict = None, db_path: str = config.DB_PATH, cal=None):
         self.cfg = cfg or config.load()
         self.db = DB(db_path)
         self.db.x("DELETE FROM blocks WHERE task_id NOT IN (SELECT id FROM tasks)")
-        self.cal = Calendar(self.cfg)
+        self.cal = cal if cal is not None else Calendar(self.cfg)
         self.llm = LLM(self.cfg, self.db)
         self.bus = bus
         self.watcher = None
         self.calendar_error = ""
+        self._last_cal_write_ts = 0.0
+
+    def note_cal_write(self) -> None:
+        import time
+        self._last_cal_write_ts = time.time()
 
     # ---- notifications ----
     def notify(self, kind: str, data=None) -> None:
@@ -47,45 +52,85 @@ class App:
         return t
 
     # ---- calendar views ----
-    def events(self, max_age: float = 30.0, refresh: bool = False) -> list:
+    def events(self, max_age: float = 30.0, refresh: bool = False, strict: bool = False) -> list:
         try:
-            evs = self.cal.window(max_age=max_age, refresh=refresh)
-            self.calendar_error = ""
+            evs = self.cal.window(max_age=max_age, refresh=refresh, strict=strict)
+            self.calendar_error = self.cal.last_error
             return evs
         except CalendarError as e:
             self.calendar_error = str(e)
+            if strict:
+                raise
             return self.cal.cached()
 
     def task_event_ids(self, task_id: int) -> set:
         rows = self.db.q("SELECT event_id FROM blocks WHERE task_id=? AND event_id!=''", (task_id,))
         return {r["event_id"] for r in rows}
 
-    def busy(self, exclude_task_id: int = None, from_dt: datetime = None) -> list:
-        """Busy intervals: calendar (minus this task's own blocks) + proposed
-        blocks of other drafts that are not in the calendar yet."""
+    def busy(self, exclude_task_id: int = None, from_dt: datetime = None,
+             exclude_block_id: int = None) -> list:
+        """Busy intervals: calendar (minus excluded task/block) + open draft/scheduled
+        DB blocks not yet represented in the calendar event list."""
         evs = self.events()
-        exclude = self.task_event_ids(exclude_task_id) if exclude_task_id else set()
+        exclude_evs = set()
+        exclude_bids = set()
         if exclude_task_id:
-            # tagged events of the task's blocks (in case ids changed)
-            ids = {r["id"] for r in self.db.q("SELECT id FROM blocks WHERE task_id=?", (exclude_task_id,))}
-            for e in evs:
-                kind, ref = tag_of(e)
-                if kind == "block" and ref in ids:
-                    exclude.add(e.get("id"))
-        out = busy_intervals(evs, exclude)
-        rows = self.db.q("SELECT b.start, b.end, b.task_id FROM blocks b JOIN tasks t ON t.id = b.task_id WHERE b.status='proposed'")
+            exclude_evs.update(self.task_event_ids(int(exclude_task_id)))
+            exclude_bids.update(
+                r["id"] for r in self.db.q("SELECT id FROM blocks WHERE task_id=?", (int(exclude_task_id),))
+            )
+        if exclude_block_id:
+            exclude_bids.add(int(exclude_block_id))
+            brow = self.db.one("SELECT event_id FROM blocks WHERE id=?", (int(exclude_block_id),))
+            if brow and brow.get("event_id"):
+                exclude_evs.add(brow["event_id"])
+
+        seen_cal_ev_ids = set()
+        seen_cal_block_ids = set()
+        for e in evs:
+            if e.get("id"):
+                seen_cal_ev_ids.add(e["id"])
+            kind, ref = tag_of(e)
+            if kind == "block":
+                seen_cal_block_ids.add(ref)
+                if ref in exclude_bids and e.get("id"):
+                    exclude_evs.add(e["id"])
+
+        out = busy_intervals(evs, exclude_evs)
+        rows = self.db.q(
+            "SELECT b.id, b.start, b.end, b.task_id, b.event_id, b.status "
+            "FROM blocks b JOIN tasks t ON t.id = b.task_id "
+            "WHERE b.status IN ('proposed', 'scheduled') AND t.status IN ('draft', 'scheduled')"
+        )
         for r in rows:
-            if r["task_id"] != exclude_task_id:
+            if r["id"] in exclude_bids:
+                continue
+            if exclude_task_id and r["task_id"] == int(exclude_task_id):
+                continue
+            if r["status"] == "scheduled" and (
+                (r.get("event_id") and r["event_id"] in seen_cal_ev_ids) or r["id"] in seen_cal_block_ids
+            ):
+                continue
+            try:
                 out.append((dt(r["start"]), dt(r["end"])))
+            except Exception:
+                continue
         return out
 
     def day_load(self, exclude_task_id: int = None) -> dict:
         load = defaultdict(int)
-        rows = self.db.q("SELECT b.start, b.end, b.task_id FROM blocks b JOIN tasks t ON t.id = b.task_id WHERE b.status IN ('proposed','scheduled')")
+        rows = self.db.q(
+            "SELECT b.start, b.end, b.task_id FROM blocks b "
+            "JOIN tasks t ON t.id = b.task_id "
+            "WHERE b.status IN ('proposed','scheduled') AND t.status IN ('draft', 'scheduled')"
+        )
         for r in rows:
-            if r["task_id"] == exclude_task_id:
+            if exclude_task_id and r["task_id"] == int(exclude_task_id):
                 continue
-            load[r["start"][:10]] += int((dt(r["end"]) - dt(r["start"])).total_seconds() // 60)
+            try:
+                load[r["start"][:10]] += int((dt(r["end"]) - dt(r["start"])).total_seconds() // 60)
+            except Exception:
+                continue
         return dict(load)
 
     # ---- categories ----

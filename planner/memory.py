@@ -10,11 +10,13 @@ Two kinds of memory feed every prompt:
 """
 from __future__ import annotations
 
+import math
 import statistics
 
 from .db import now_iso
 
 PRIOR_WEIGHT = 3
+PRIOR_MINUTES = 120.0
 
 
 def deduplicate_samples(db) -> int:
@@ -108,53 +110,108 @@ def delete_sample(db, sample_id: int) -> None:
     db.x("DELETE FROM samples WHERE id=?", (int(sample_id),))
 
 
-def ratio(db, kind: str, scope: str = None) -> dict:
-    deduplicate_samples(db)
-    if scope:
-        rows = db.q("SELECT estimated, actual FROM samples WHERE kind=? AND scope=? ORDER BY id DESC LIMIT 30",
-                    (kind, scope))
+def _sample_rows_filtered(db, kind: str, scope: str = None) -> list:
+    if kind == "task":
+        # Exclude whole-task sample (`task:<id>`) if any `subtask:<sid>` sample exists for that same task
+        extra = (
+            " AND NOT (ref LIKE 'task:%' AND EXISTS ("
+            "   SELECT 1 FROM subtasks st JOIN samples sp "
+            "   ON sp.kind='task' AND sp.ref = ('subtask:' || st.id) "
+            "   WHERE st.task_id = CAST(substr(samples.ref, 6) AS INTEGER)"
+            " ))"
+        )
     else:
-        rows = db.q("SELECT estimated, actual FROM samples WHERE kind=? ORDER BY id DESC LIMIT 60", (kind,))
-    n = len(rows)
+        extra = ""
+    if scope:
+        return db.q(
+            "SELECT estimated, actual FROM samples WHERE kind=? AND scope=?" + extra + " ORDER BY id DESC LIMIT 40",
+            (kind, scope)
+        )
+    return db.q(
+        "SELECT estimated, actual FROM samples WHERE kind=?" + extra + " ORDER BY id DESC LIMIT 80",
+        (kind,)
+    )
+
+
+def ratio(db, kind: str, scope: str = None) -> dict:
+    rows = _sample_rows_filtered(db, kind, scope)
+    valid = [(max(1, int(r["estimated"])), max(1, int(r["actual"]))) for r in rows if int(r["estimated"] or 0) > 0 and int(r["actual"] or 0) > 0]
+    n = len(valid)
     if not n:
-        return {"n": 0, "ratio": 1.0, "raw": None}
-    raw = statistics.median(r["actual"] / r["estimated"] for r in rows)
-    blended = (raw * n + 1.0 * PRIOR_WEIGHT) / (n + PRIOR_WEIGHT)
-    return {"n": n, "ratio": round(max(0.5, min(2.0, blended)), 2), "raw": round(raw, 2)}
+        return {"n": 0, "ratio": 1.0, "raw": None, "spread": None}
+
+    # Duration-weighted geometric mean of ratios (log-space), plus Bayesian shrinkage toward 1.0
+    total_w = sum(est for est, _ in valid)
+    log_sum = sum(est * math.log(act / est) for est, act in valid)
+    raw = math.exp(log_sum / total_w)
+
+    # Shrink in log-space using PRIOR_MINUTES (default 120 min) so short tiny subtasks don't swing multiplier
+    blended_log = log_sum / (total_w + PRIOR_MINUTES)
+    blended = math.exp(blended_log)
+
+    ratios_list = [act / est for est, act in valid]
+    spread = round(statistics.pstdev(ratios_list), 2) if n >= 2 else 0.0
+    return {
+        "n": n,
+        "ratio": round(max(0.5, min(2.0, blended)), 2),
+        "raw": round(raw, 2),
+        "spread": spread,
+    }
+
+
+def effective_multiplier(db, scope: str = None, min_cat_samples: int = 3) -> dict:
+    """Selects ONE deterministic multiplier: category ratio when n >= min_cat_samples, else overall."""
+    if scope:
+        local = ratio(db, "task", scope)
+        if local["n"] >= min_cat_samples:
+            return {**local, "source": "category", "scope": scope}
+    overall = ratio(db, "task")
+    if overall["n"] > 0:
+        return {**overall, "source": "overall", "scope": "global"}
+    return {"n": 0, "ratio": 1.0, "raw": None, "spread": None, "source": "prior", "scope": scope or "global"}
 
 
 def calibration_text(db, scope: str) -> str:
     overall = ratio(db, "task")
-    local = ratio(db, "task", scope)
-    lines = []
+    local = ratio(db, "task", scope) if scope else {"n": 0}
+    eff = effective_multiplier(db, scope)
+    lines = [
+        "- NOTE: Output RAW, uncalibrated minute estimates. Python will deterministically multiply your subtask minutes by %.2f× (source: %s, n=%d)."
+        % (eff["ratio"], eff["source"], eff["n"])
+    ]
     if overall["n"]:
-        lines.append("- Across all tasks: actual/estimated median %.2f over %d samples → calibrated multiplier %.2f"
-                     % (overall["raw"], overall["n"], overall["ratio"]))
+        lines.append("- Across all tasks: weighted actual/est %.2f (spread ±%.2f) over %d samples → %.2f×"
+                     % (overall["raw"], overall.get("spread") or 0.0, overall["n"], overall["ratio"]))
     if local["n"]:
-        lines.append("- In this category: median %.2f over %d samples → multiplier %.2f"
-                     % (local["raw"], local["n"], local["ratio"]))
+        lines.append("- In category '%s': weighted %.2f (spread ±%.2f) over %d samples → %.2f×"
+                     % (scope, local["raw"], local.get("spread") or 0.0, local["n"], local["ratio"]))
         recent = db.q("SELECT label, estimated, actual FROM samples WHERE kind='task' AND scope=? "
                       "ORDER BY id DESC LIMIT 6", (scope,))
         for r in recent:
-            lines.append("  · '%s': estimated %d min, took %d min" % (r["label"], r["estimated"], r["actual"]))
-    return "\n".join(lines) or "- No completed work recorded yet (no calibration data)."
+            lines.append("  · '%s': raw/est %d min, took %d min" % (r["label"], r["estimated"], r["actual"]))
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------- beliefs
-def beliefs(db, scopes: list) -> list:
+def beliefs(db, scopes: list, limit: int = 12) -> list:
     if not scopes:
         return []
     marks = ",".join("?" * len(scopes))
-    return db.q("SELECT id, scope, text, updated_at FROM beliefs WHERE scope IN (%s) ORDER BY id" % marks,
-                tuple(scopes))
+    return db.q(
+        "SELECT id, scope, text, updated_at FROM beliefs WHERE scope IN (%s) ORDER BY updated_at DESC, id DESC LIMIT ?" % marks,
+        tuple(scopes) + (int(limit),)
+    )
 
 
-def beliefs_text(db, scopes: list) -> str:
-    rows = beliefs(db, scopes)
+def beliefs_text(db, scopes: list, limit: int = 12) -> str:
+    rows = beliefs(db, scopes, limit=limit)
     return "\n".join("- [b%d · %s] %s" % (r["id"], r["scope"], r["text"]) for r in rows) or "- (none yet)"
 
 
-def remember(db, scope: str, text: str, replace_id=None, source: str = "agent") -> int:
+def remember(db, scope: str, text: str, replace_id=None, source: str = "agent", valid_scopes: set = None) -> int:
+    scope = (scope or "global").strip() or "global"
+    if valid_scopes is not None and scope not in valid_scopes:
+        raise ValueError(f"Invalid belief scope {scope!r}")
     text = (text or "").strip()[:400]
     if not text:
         return 0
@@ -165,6 +222,7 @@ def remember(db, scope: str, text: str, replace_id=None, source: str = "agent") 
             return row["id"]
     dup = db.one("SELECT id FROM beliefs WHERE scope=? AND lower(text)=lower(?)", (scope, text))
     if dup:
+        db.update("beliefs", dup["id"], {"updated_at": now_iso()})
         return dup["id"]
     return db.insert("beliefs", {"scope": scope, "text": text, "source": source,
                                  "created_at": now_iso(), "updated_at": now_iso()})
