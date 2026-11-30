@@ -16,7 +16,7 @@ from __future__ import annotations
 import json
 import time
 
-from ..llm import LLMUnavailable, extract_json
+from ..llm import LLMCancelled, LLMUnavailable, extract_json
 
 RESULT_CAP = 3500        # chars per tool result
 TURN_CAP = 10000         # chars of tool results per turn
@@ -37,13 +37,14 @@ class Tool:
 
 class Agent:
     def __init__(self, llm, purpose: str, system: str, tools: list, max_steps: int = 4,
-                 on_trace=None, looks_final=None):
+                 on_trace=None, looks_final=None, cancel_event=None):
         self.llm = llm
         self.purpose = purpose
         self.tools = {t.name: t for t in tools}
         self.max_steps = max(1, max_steps)
         self.on_trace = on_trace or (lambda step: None)
         self.looks_final = looks_final or (lambda obj: False)
+        self.cancel_event = cancel_event
         self.trace = []
         self.system = system.strip() + "\n\n" + self._protocol()
 
@@ -74,19 +75,29 @@ class Agent:
         except Exception:
             pass
 
+    def _check_cancelled(self) -> None:
+        if self.cancel_event and self.cancel_event.is_set():
+            self._emit({"type": "cancelled", "text": "Stopped by user"})
+            raise LLMCancelled("Stopped by user")
+
     def run(self, user: str) -> dict:
         messages = [{"role": "system", "content": self.system}, {"role": "user", "content": user}]
         for turn in range(1, self.max_steps + 1):
+            self._check_cancelled()
             last = turn == self.max_steps
             if last and turn > 1:
                 messages[-1]["content"] += ("\n\nThis is your FINAL turn: reply now with "
                                             "{\"thought\": ..., \"final\": {...}} using what you know.")
             self._emit({"type": "thinking", "turn": turn})
             try:
-                text = self.llm.chat(messages, purpose=self.purpose)
+                text = self.llm.chat(messages, purpose=self.purpose, cancel_event=self.cancel_event)
+            except LLMCancelled:
+                self._emit({"type": "cancelled", "text": "Stopped by user"})
+                raise
             except LLMUnavailable as e:
                 self._emit({"type": "error", "text": str(e)})
                 raise AgentError(str(e))
+            self._check_cancelled()
             obj = extract_json(text)
             if obj is None:
                 self._emit({"type": "error", "text": "reply was not JSON: %s" % text[:200]})

@@ -111,9 +111,9 @@ def build_habit_context(app, user_message: str) -> str:
     return "\n".join(parts)
 
 
-def run_habit_chat(app, user_message: str, on_trace=None) -> tuple[dict, list]:
+def run_habit_chat(app, user_message: str, on_trace=None, cancel_event=None) -> tuple[dict, list]:
     tools = calendar_tools(app) + memory_tools(app, ["global", "habits"])
-    agent = Agent(app.llm, "habits", SYSTEM, tools, max_steps=3, on_trace=on_trace)
+    agent = Agent(app.llm, "habits", SYSTEM, tools, max_steps=3, on_trace=on_trace, cancel_event=cancel_event)
     context = build_habit_context(app, user_message)
     plan = agent.run(context)
     return plan, agent.trace

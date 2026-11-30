@@ -31,7 +31,7 @@ class TestTasks(unittest.TestCase):
         shutil.rmtree(self.temp_dir)
 
     def test_task_lifecycle_and_feedback(self):
-        day = _next_future_weekday(2)
+        day = _next_future_weekday(4)
         task = tasks_mgr.submit_task_input(self.app, "Implement coreference evaluation metrics", category="thesis")
         self.assertIsNotNone(task)
         self.assertEqual(task["category"], "thesis")
@@ -39,8 +39,8 @@ class TestTasks(unittest.TestCase):
         self.assertGreater(len(task["blocks"]), 0)
 
         b0 = task["blocks"][0]
-        moved = tasks_mgr.move_block(self.app, b0["id"], f"{day}T10:00", f"{day}T11:00")
-        self.assertEqual(moved["start"], f"{day}T10:00")
+        moved = tasks_mgr.move_block(self.app, b0["id"], f"{day}T15:00", f"{day}T16:00")
+        self.assertEqual(moved["start"], f"{day}T15:00")
         self.assertEqual(moved["pinned"], 1)
 
         s0 = task["subtasks"][0]
@@ -168,13 +168,135 @@ class TestTasks(unittest.TestCase):
         if b_reopen:
             self.assertEqual(b_reopen["status"], "proposed")
 
-        # Scheduled task reopen restores block to 'scheduled'
+        # Scheduled task keeps its Calendar event when ticked done, and reopen restores 'scheduled'
         tasks_mgr.schedule_task(self.app, tid)
+        b_before = self.app.db.one("SELECT event_id FROM blocks WHERE subtask_id=?", (sid,))
+        ev_id = b_before["event_id"]
+        self.assertTrue(bool(ev_id))
         tasks_mgr.complete_subtask(self.app, sid, actual_minutes=45, done=True)
+        b_done = self.app.db.one("SELECT status, event_id FROM blocks WHERE subtask_id=?", (sid,))
+        self.assertEqual(b_done["status"], "done")
+        self.assertEqual(b_done["event_id"], ev_id)
+        self.assertIn(ev_id, self.cal.store)
         tasks_mgr.complete_subtask(self.app, sid, done=False)
         b_sched = self.app.db.one("SELECT status FROM blocks WHERE subtask_id=?", (sid,))
         if b_sched:
             self.assertEqual(b_sched["status"], "scheduled")
+
+    def test_off_hours_slot_preserved_in_21_to_00_and_00_to_07(self):
+        day = _next_future_weekday(3)
+        slot_night, slot_night_end = tasks_mgr.find_nearest_free_slot(self.app, f"{day}T21:30", 60)
+        self.assertEqual(slot_night.strftime("%Y-%m-%dT%H:%M"), f"{day}T21:30")
+        self.assertEqual(slot_night_end.strftime("%Y-%m-%dT%H:%M"), f"{day}T22:30")
+
+        slot_early, slot_early_end = tasks_mgr.find_nearest_free_slot(self.app, f"{day}T05:30", 60)
+        self.assertEqual(slot_early.strftime("%Y-%m-%dT%H:%M"), f"{day}T05:30")
+        self.assertEqual(slot_early_end.strftime("%Y-%m-%dT%H:%M"), f"{day}T06:30")
+
+    def test_remove_subtask_explicit_and_via_llm_edit(self):
+        task = tasks_mgr.submit_task_input(self.app, "Implement LLM pipeline and evaluate experiments", category="thesis")
+        tid = task["id"]
+        subs = task["subtasks"]
+        self.assertGreaterEqual(len(subs), 2)
+        s0, s1 = subs[0], subs[1]
+        expected_rem = s0["minutes"]
+
+        # Remove second subtask explicitly from draft -> linked block removed, estimate recomputed
+        updated = tasks_mgr.remove_subtask(self.app, tid, subtask_id=s1["id"])
+        self.assertEqual(len(updated["subtasks"]), len(subs) - 1)
+        self.assertEqual(updated["subtasks"][0]["id"], s0["id"])
+        self.assertEqual(updated["estimate_minutes"], sum(s["minutes"] for s in updated["subtasks"]))
+        self.assertEqual(len(self.app.db.q("SELECT * FROM blocks WHERE subtask_id=?", (s1["id"],))), 0)
+
+        # Schedule remaining task, then remove first subtask via AI edit request -> Calendar event deleted cleanly
+        tasks_mgr.schedule_task(self.app, tid)
+        ev_id = self.app.db.one("SELECT event_id FROM blocks WHERE subtask_id=?", (s0["id"],))["event_id"]
+        self.assertIn(ev_id, self.cal.store)
+        res = tasks_mgr.submit_task_input(self.app, "remove subtask 1", target_task_id=tid)
+        self.assertIn("task", res)
+        self.assertEqual(len(res["task"]["subtasks"]), len(subs) - 2)
+        self.assertNotIn(ev_id, self.cal.store)
+
+    def test_llm_cancel_job_aborts_generation(self):
+        from planner.llm import LLMCancelled
+        tasks_before = len(self.app.db.q("SELECT id FROM tasks"))
+        evt = self.app.register_llm_job("job-stop-1")
+        cancelled = self.app.cancel_llm_job("job-stop-1")
+        self.assertEqual(cancelled, 1)
+        with self.assertRaises(LLMCancelled):
+            tasks_mgr.submit_task_input(self.app, "Write evaluation section", category="thesis", cancel_event=evt)
+        self.app.clear_llm_job("job-stop-1")
+        self.assertEqual(len(self.app.db.q("SELECT id FROM tasks")), tasks_before)
+
+    def test_llm_first_planned_blocks_create_and_reschedule_with_collision_validation(self):
+        from unittest.mock import patch
+        day = _next_future_weekday(4)
+        # Put a real meeting at 14:00-15:00 so we test collision validation on overlapping LLM slot
+        self.cal.store["mtg-1"] = {
+            "id": "mtg-1",
+            "title": "Lab Sync",
+            "calendar": "Work",
+            "start": f"{day}T14:00:00",
+            "end": f"{day}T15:00:00",
+            "all_day": False,
+        }
+        fake_plan = {
+            "category": "thesis",
+            "title": "Write LLM Scheduler Tests",
+            "summary": "Verify LLM-first scheduling.",
+            "files": [],
+            "complexity": "M",
+            "estimate_minutes": 120,
+            "confidence": 0.9,
+            "deadline": "",
+            "deadline_source": "",
+            "priority": 2,
+            "deep_work": True,
+            "subtasks": [
+                {"title": "Draft night session", "minutes": 60, "splittable": False, "notes": ""},
+                {"title": "Review afternoon session", "minutes": 60, "splittable": False, "notes": ""},
+            ],
+            "warnings": [],
+            "prefs": {
+                "earliest": None,
+                "preferred_time": "any",
+                "max_block_minutes": 90,
+                "spread": True,
+                "planned_blocks": [
+                    {"subtask_index": 1, "title": "Draft night session", "start": f"{day}T21:00", "end": f"{day}T22:00"},
+                    # Collides with Lab Sync 14:00-15:00 -> validator must nudge it
+                    {"subtask_index": 2, "title": "Review afternoon session", "start": f"{day}T14:15", "end": f"{day}T15:15"},
+                ],
+                "notes": ""
+            },
+            "rationale": "Placed directly by LLM."
+        }
+        with patch("planner.agents.task_agent.run", return_value=(fake_plan, [])):
+            t = tasks_mgr.submit_task_input(self.app, "Write LLM scheduler tests", category="thesis")
+
+        blocks = sorted(t["blocks"], key=lambda b: b["start"])
+        self.assertEqual(len(blocks), 2)
+        # Non-colliding 21:00-22:00 off-hours slot chosen by LLM must be kept verbatim
+        self.assertTrue(any(b["start"] == f"{day}T21:00" and b["end"] == f"{day}T22:00" for b in blocks))
+        # Colliding 14:15 slot must be nudged away from Lab Sync with a warning
+        self.assertFalse(any(b["start"] == f"{day}T14:15" for b in blocks))
+        self.assertTrue(any("Adjusted LLM slot" in w for w in t["warnings"]))
+
+        # Mode A reschedule with LLM-chosen planned_blocks
+        day2 = _next_future_weekday(5)
+        res = tasks_mgr.apply_task_edits(self.app, [{
+            "action": "reschedule_task",
+            "task_id": t["id"],
+            "planned_blocks": [
+                {"subtask_index": 1, "start": f"{day2}T06:00", "end": f"{day2}T07:00"},
+                {"subtask_index": 2, "start": f"{day2}T20:30", "end": f"{day2}T21:30"},
+            ]
+        }], reply="Rescheduled directly by LLM")
+        new_blocks = sorted(res["task"]["blocks"], key=lambda b: b["start"])
+        self.assertEqual([(b["start"], b["end"]) for b in new_blocks], [
+            (f"{day2}T06:00", f"{day2}T07:00"),
+            (f"{day2}T20:30", f"{day2}T21:30"),
+        ])
 
 
 if __name__ == "__main__":

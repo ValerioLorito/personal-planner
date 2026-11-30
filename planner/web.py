@@ -122,6 +122,13 @@ class PlannerHandler(SimpleHTTPRequestHandler):
             self._check_same_origin()
             body = self._read_json_body()
 
+            if path == "/api/llm/cancel":
+                jid = str(body.get("job_id") or "").strip() or "all"
+                cnt = self.app.cancel_llm_job(jid)
+                self.app.notify("agent_trace", {"type": "cancelled", "job_id": jid, "text": "Stopped by user"})
+                self.app.notify("tasks_changed", {"action": "cancelled", "job_id": jid, "id": 0})
+                return self._send_json({"ok": True, "cancelled": cnt, "job_id": jid})
+
             # Task operations
             if path == "/api/tasks":
                 input_text = str(body.get("input_text") or "").strip()
@@ -129,14 +136,28 @@ class PlannerHandler(SimpleHTTPRequestHandler):
                     return self._send_error(400, "input_text is required")
                 category = str(body.get("category") or "")
                 target_task_id = int(body["task_id"]) if body.get("task_id") else None
+                import uuid
+                job_id = str(body.get("job_id") or uuid.uuid4().hex[:12])
+                cancel_evt = self.app.register_llm_job(job_id)
                 # Run planning / editing in background thread, trace streamed via SSE
                 def run_plan():
+                    from .llm import LLMCancelled
                     def on_trace(step):
-                        self.app.notify("agent_trace", step)
-                    tasks_mgr.submit_task_input(self.app, input_text, category,
-                                                target_task_id=target_task_id, on_trace=on_trace)
+                        s = dict(step)
+                        s["job_id"] = job_id
+                        self.app.notify("agent_trace", s)
+                    try:
+                        tasks_mgr.submit_task_input(self.app, input_text, category,
+                                                    target_task_id=target_task_id, on_trace=on_trace,
+                                                    cancel_event=cancel_evt)
+                    except LLMCancelled:
+                        self.app.notify("agent_trace", {"type": "cancelled", "job_id": job_id, "text": "Stopped by user"})
+                        self.app.notify("tasks_changed", {"action": "cancelled", "job_id": job_id, "id": target_task_id or 0})
+                        self.app.toast("Generation stopped", "info")
+                    finally:
+                        self.app.clear_llm_job(job_id)
                 self.app.background("PlanTask", run_plan)
-                return self._send_json({"ok": True, "status": "planning_started"})
+                return self._send_json({"ok": True, "status": "planning_started", "job_id": job_id})
 
             m = re.match(r"^/api/tasks/(\d+)/deadline$", path)
             if m:
@@ -238,8 +259,19 @@ class PlannerHandler(SimpleHTTPRequestHandler):
                 msg = str(body.get("message") or "").strip()
                 if not msg:
                     return self._send_error(400, "message is required")
+                import uuid
                 from .agents import habit_agent
-                plan, trace = habit_agent.run_habit_chat(self.app, msg)
+                from .llm import LLMCancelled
+                job_id = str(body.get("job_id") or uuid.uuid4().hex[:12])
+                cancel_evt = self.app.register_llm_job(job_id)
+                try:
+                    plan, trace = habit_agent.run_habit_chat(self.app, msg, cancel_event=cancel_evt)
+                    if cancel_evt.is_set():
+                        raise LLMCancelled("Stopped by user")
+                except LLMCancelled:
+                    return self._send_json({"ok": False, "cancelled": True, "reply": "Stopped by user.", "actions_taken": []})
+                finally:
+                    self.app.clear_llm_job(job_id)
                 reply_data = plan.get("reply", "Understood.")
                 actions_taken = []
                 for a in plan.get("actions", []):
@@ -721,6 +753,18 @@ class PlannerHandler(SimpleHTTPRequestHandler):
                     raise _BadRequestError(f"Block #{bid} does not belong to Task #{tid}")
                 ok = tasks_mgr.remove_block(self.app, bid)
                 return self._send_json({"ok": ok})
+
+            m = re.match(r"^/api/tasks/(\d+)/subtasks/(\d+)$", path)
+            if m:
+                tid = int(m.group(1))
+                sid = int(m.group(2))
+                s_row = self.app.db.one("SELECT task_id FROM subtasks WHERE id=?", (sid,))
+                if not s_row:
+                    raise ValueError(f"Subtask #{sid} not found")
+                if s_row["task_id"] != tid:
+                    raise _BadRequestError(f"Subtask #{sid} does not belong to Task #{tid}")
+                updated = tasks_mgr.remove_subtask(self.app, tid, subtask_id=sid)
+                return self._send_json({"ok": True, "task": updated})
 
             m = re.match(r"^/api/habits/(\d+)$", path)
             if m:

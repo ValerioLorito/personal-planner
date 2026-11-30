@@ -111,6 +111,58 @@ class TestLLM(unittest.TestCase):
                 self.assertNotIn("openrouter", keys)
                 self.assertEqual(keys.get("gemini"), "AIzaSyTestGemini123")
 
+    def test_gemini_json_mode_and_503_fallback(self):
+        import io
+        import json
+        import urllib.error
+        cfg = {
+            "llm": {
+                "provider": "gemini",
+                "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/",
+                "model": "gemini-3.8-flash",
+                "api_key_env": "GEMINI_API_KEY",
+                "daily_budget": 1500,
+                "watch_budget": 300,
+            }
+        }
+        llm = LLM(cfg, self.db)
+        seen_bodies = []
+
+        class _FakeResp:
+            def __init__(self, payload):
+                self._raw = json.dumps(payload).encode()
+            def read(self):
+                return self._raw
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        def fake_urlopen(req, timeout=120):
+            body = json.loads(req.data.decode())
+            seen_bodies.append(body)
+            if body["model"] == "gemini-3.8-flash":
+                raise urllib.error.HTTPError(
+                    req.full_url, 503, "Service Unavailable", {},
+                    io.BytesIO(b'{"error": {"message": "high demand"}}')
+                )
+            return _FakeResp({
+                "model": body["model"],
+                "choices": [{"message": {"content": '{"thought": "ok", "final": {"ok": true}}'}, "finish_reason": "stop"}]
+            })
+
+        with patch.object(llm, "api_key", return_value="AIzaSyFakeKey"), \
+             patch("urllib.request.urlopen", side_effect=fake_urlopen), \
+             patch("time.sleep", return_value=None):
+            out = llm.chat([{"role": "user", "content": "plan"}], purpose="task")
+
+        self.assertIn('"final"', out)
+        # Every Gemini agent request must send response_format=json_object to prevent MALFORMED_FUNCTION_CALL
+        self.assertTrue(all(b.get("response_format") == {"type": "json_object"} for b in seen_bodies))
+        # Must have tried primary gemini-3.8-flash then fallen back to gemini-3.5-flash
+        self.assertEqual(seen_bodies[0]["model"], "gemini-3.8-flash")
+        self.assertEqual(seen_bodies[-1]["model"], "gemini-3.5-flash")
+
 
 if __name__ == "__main__":
     unittest.main()

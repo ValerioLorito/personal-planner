@@ -25,6 +25,10 @@ class LLMUnavailable(Exception):
     """Not configured, out of budget, or the endpoint failed."""
 
 
+class LLMCancelled(Exception):
+    """Generation explicitly stopped by user."""
+
+
 _SECRET_WRITE_LOCK = threading.Lock()
 
 
@@ -254,13 +258,15 @@ class LLM:
             return {"ok": False, "error": "LLM not configured (missing model, URL, or API key)"}
         try:
             reply = self.chat([{"role": "user", "content": "Respond with the single word: OK"}],
-                              purpose="test", max_tokens=250)
+                              purpose="test", max_tokens=64)
             return {"ok": True, "reply": reply.strip(), "model": self.c.get("model", "")}
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
     # ---- the call ----
-    def chat(self, messages: list, purpose: str, max_tokens: int = 4500) -> str:
+    def chat(self, messages: list, purpose: str, max_tokens: int = 4500, cancel_event=None) -> str:
+        if cancel_event and cancel_event.is_set():
+            raise LLMCancelled("Stopped by user")
         is_test = (purpose == "test")
         is_watch = purpose.startswith("watch")
         if not self.ready():
@@ -278,67 +284,142 @@ class LLM:
 
         try:
             url = self.c["base_url"].rstrip("/") + "/chat/completions"
-            body = {"model": self.c["model"], "messages": messages,
-                    "temperature": self.c.get("temperature", 0.2), "max_tokens": max_tokens}
-            # Cap reasoning tokens on OpenRouter so reasoning models don't starve content
-            if "openrouter.ai" in url:
-                body["reasoning"] = {"max_tokens": 800}
+            url_low = url.lower()
+            is_gemini = "generativelanguage.googleapis.com" in url_low
+            primary_model = self.c["model"]
 
             headers = {"Content-Type": "application/json"}
-            if "openrouter.ai" in url:
+            if "openrouter.ai" in url_low:
                 headers["HTTP-Referer"] = "http://127.0.0.1/planner"
                 headers["X-Title"] = "Planner"
             key = self.api_key()
             if key:
                 headers["Authorization"] = "Bearer " + key
+
+            timeout_sec = min(int(self.c.get("timeout", 120)), 30) if is_test else int(self.c.get("timeout", 120))
+            if is_gemini:
+                # If the selected Gemini model is overloaded (503 high demand) or unavailable, try stable Flash fallbacks
+                fallbacks = [m for m in ("gemini-3.5-flash", "gemini-2.5-flash", "gemini-3.5-flash-lite") if m != primary_model]
+                model_candidates = [primary_model] + ([] if is_test else fallbacks)
+            else:
+                model_candidates = [primary_model]
+
+            def _sleep_cancelable(sec: float):
+                steps = max(1, int(sec / 0.1))
+                for _ in range(steps):
+                    if cancel_event and cancel_event.is_set():
+                        raise LLMCancelled("Stopped by user")
+                    time.sleep(0.1)
+
             last_err = ""
-            for attempt in range(2):
-                req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
-                try:
-                    with urllib.request.urlopen(req, timeout=self.c.get("timeout", 120)) as resp:
-                        payload = json.loads(resp.read().decode("utf-8", "replace"))
-                    if payload.get("error"):
-                        err_val = payload["error"]
-                        msg = err_val.get("message", err_val) if isinstance(err_val, dict) else str(err_val)
-                        last_err = str(msg)[:300]
-                        self._record(purpose, False, payload.get("model", ""), last_err)
-                        break
-                    choice = (payload.get("choices") or [{}])[0]
-                    msg = choice.get("message", {})
-                    text = msg.get("content") or ""
-                    # If content is empty but model produced reasoning, check if reasoning has the text/JSON
-                    if not text.strip() and msg.get("reasoning"):
-                        text = msg["reasoning"]
-                    model_name = payload.get("model", "")
-                    if not text.strip():
-                        finish = choice.get("finish_reason", "unknown")
-                        last_err = "empty completion (finish_reason: %s) from %s" % (finish, model_name or "model")
-                        self._record(purpose, False, model_name, last_err)
-                        break
-                    self._record(purpose, True, model_name, "")
-                    return strip_think(text)
-                except urllib.error.HTTPError as e:
-                    detail = e.read().decode("utf-8", "replace")[:500]
-                    msg = detail
+            for m_idx, model_id in enumerate(model_candidates):
+                use_json_fmt = bool(is_gemini and not is_test)
+                max_attempts = 2 if m_idx == 0 else 1
+                for attempt in range(max_attempts):
+                    if cancel_event and cancel_event.is_set():
+                        raise LLMCancelled("Stopped by user")
+                    body = {
+                        "model": model_id,
+                        "messages": messages,
+                        "temperature": self.c.get("temperature", 0.2),
+                        "max_tokens": max_tokens,
+                    }
+                    # Cap reasoning tokens on OpenRouter so reasoning models don't starve content
+                    if "openrouter.ai" in url_low:
+                        body["reasoning"] = {"max_tokens": 800}
+                    if is_gemini:
+                        if use_json_fmt:
+                            # Prevents Gemini's OpenAI-compat endpoint from emitting MALFORMED_FUNCTION_CALL on tool-JSON prompts
+                            body["response_format"] = {"type": "json_object"}
+                        if is_test:
+                            body["reasoning_effort"] = "low"
+
+                    req = urllib.request.Request(url, data=json.dumps(body).encode(), headers=headers)
                     try:
-                        p = json.loads(detail)
-                        if isinstance(p, list) and p and isinstance(p[0], dict):
-                            p = p[0]
-                        if isinstance(p, dict) and "error" in p:
-                            e_val = p["error"]
-                            msg = e_val.get("message", detail) if isinstance(e_val, dict) else str(e_val)
-                    except Exception:
-                        pass
-                    last_err = "HTTP %d: %s" % (e.code, msg)
-                    self._record(purpose, False, "", last_err)
-                    if e.code in (429, 502, 503) and attempt == 0:
-                        time.sleep(4)
-                        continue
-                    break
-                except Exception as e:  # network, timeout, bad JSON
-                    last_err = "%s: %s" % (type(e).__name__, e)
-                    self._record(purpose, False, "", last_err)
-                    break
+                        raw_result = [None, None]  # [payload_dict, exc]
+                        done_evt = threading.Event()
+
+                        def _do_request():
+                            try:
+                                with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                                    raw_result[0] = json.loads(resp.read().decode("utf-8", "replace"))
+                            except Exception as ex:
+                                raw_result[1] = ex
+                            finally:
+                                done_evt.set()
+
+                        if cancel_event is not None:
+                            t = threading.Thread(target=_do_request, daemon=True)
+                            t.start()
+                            while not done_evt.wait(timeout=0.15):
+                                if cancel_event.is_set():
+                                    raise LLMCancelled("Stopped by user")
+                            if cancel_event.is_set():
+                                raise LLMCancelled("Stopped by user")
+                            if raw_result[1] is not None:
+                                raise raw_result[1]
+                            payload = raw_result[0]
+                        else:
+                            with urllib.request.urlopen(req, timeout=timeout_sec) as resp:
+                                payload = json.loads(resp.read().decode("utf-8", "replace"))
+
+                        if payload.get("error"):
+                            err_val = payload["error"]
+                            msg = err_val.get("message", err_val) if isinstance(err_val, dict) else str(err_val)
+                            last_err = str(msg)[:300]
+                            self._record(purpose, False, payload.get("model", model_id), last_err)
+                            break
+                        choice = (payload.get("choices") or [{}])[0]
+                        msg = choice.get("message", {})
+                        text = msg.get("content") or ""
+                        # If content is empty but model produced reasoning, check if reasoning has the text/JSON
+                        if not text.strip() and msg.get("reasoning"):
+                            text = msg["reasoning"]
+                        model_name = payload.get("model", "") or model_id
+                        if not text.strip():
+                            finish = choice.get("finish_reason", "unknown")
+                            last_err = "empty completion (finish_reason: %s) from %s" % (finish, model_name or "model")
+                            self._record(purpose, False, model_name, last_err)
+                            if "MALFORMED_FUNCTION_CALL" in str(finish) and attempt + 1 < max_attempts:
+                                _sleep_cancelable(1.0)
+                                continue
+                            break
+                        self._record(purpose, True, model_name, "")
+                        return strip_think(text)
+                    except LLMCancelled:
+                        raise
+                    except urllib.error.HTTPError as e:
+                        detail = e.read().decode("utf-8", "replace")[:500]
+                        msg = detail
+                        try:
+                            p = json.loads(detail)
+                            if isinstance(p, list) and p and isinstance(p[0], dict):
+                                p = p[0]
+                            if isinstance(p, dict) and "error" in p:
+                                e_val = p["error"]
+                                msg = e_val.get("message", detail) if isinstance(e_val, dict) else str(e_val)
+                        except Exception:
+                            pass
+                        last_err = "HTTP %d: %s" % (e.code, msg)
+                        self._record(purpose, False, model_id, last_err)
+                        # If Gemini rejects response_format / reasoning_effort with HTTP 400, retry once without them
+                        if e.code == 400 and is_gemini and use_json_fmt and attempt + 1 < max_attempts:
+                            use_json_fmt = False
+                            continue
+                        if e.code in (429, 502, 503, 504) and attempt + 1 < max_attempts:
+                            _sleep_cancelable(2.5 if is_gemini else 4.0)
+                            continue
+                        # Only fall back to another Gemini model on transient overload / model-not-found
+                        if is_gemini and e.code in (404, 429, 502, 503, 504):
+                            break
+                        raise LLMUnavailable(last_err)
+                    except Exception as e:  # network, timeout, bad JSON
+                        last_err = "%s: %s" % (type(e).__name__, e)
+                        self._record(purpose, False, model_id, last_err)
+                        if "timed out" in last_err.lower() and attempt + 1 < max_attempts:
+                            _sleep_cancelable(1.5)
+                            continue
+                        break
             raise LLMUnavailable(last_err or "LLM call failed")
         finally:
             if not is_test:

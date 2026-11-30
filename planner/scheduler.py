@@ -25,7 +25,8 @@ def hm(s: str) -> tuple:
 
 def at(day: datetime, s: str) -> datetime:
     h, m = hm(s)
-    return day.replace(hour=h, minute=m, second=0, microsecond=0)
+    base = day.replace(hour=0, minute=0, second=0, microsecond=0)
+    return base + timedelta(hours=h, minutes=m)
 
 
 def round_up(d: datetime, step: int = 5) -> datetime:
@@ -86,9 +87,15 @@ class Scheduler:
         self.task_load = {}
 
     # ---- free gaps of one day ----
-    def gaps(self, day: datetime, busy_list: list = None) -> list:
-        start = at(day, self.w["day_start"])
-        end = at(day, self.w["day_end"])
+    def gaps(self, day: datetime, busy_list: list = None, allow_off_hours: bool = False) -> list:
+        if allow_off_hours:
+            start = day.replace(hour=0, minute=0, second=0, microsecond=0)
+            end = start + timedelta(days=1)
+        else:
+            start = at(day, self.w["day_start"])
+            end = at(day, self.w["day_end"])
+            if end <= start:
+                end = start.replace(hour=0, minute=0) + timedelta(days=1)
         earliest = round_up(self.now + timedelta(minutes=self.w["now_margin_min"]))
         if end <= earliest:
             return []
@@ -117,25 +124,38 @@ class Scheduler:
                 yield d
             d += timedelta(days=1)
 
+    def _split_at(self, gaps: list, boundary: datetime) -> tuple[list, list]:
+        before, after = [], []
+        min_sec = self.w["min_block_min"] * 60
+        for gs, ge in gaps:
+            if ge <= boundary:
+                before.append((gs, ge))
+            elif gs >= boundary:
+                after.append((gs, ge))
+            else:
+                if (boundary - gs).total_seconds() >= min_sec:
+                    before.append((gs, boundary))
+                if (ge - boundary).total_seconds() >= min_sec:
+                    after.append((boundary, ge))
+        return before, after
+
     def _order(self, gaps: list, pref: str, day: datetime = None) -> list:
+        ref_day = day or (gaps[0][0] if gaps else None)
         if pref == "afternoon":
             # Split wide morning-to-evening gaps at 13:00 so afternoon slices come first
-            noon_break = at(day, "13:00") if day else (gaps[0][0].replace(hour=13, minute=0, second=0, microsecond=0) if gaps else None)
+            noon_break = at(ref_day, "13:00") if ref_day else None
             if noon_break:
-                aft, morn = [], []
-                min_sec = self.w["min_block_min"] * 60
-                for gs, ge in gaps:
-                    if ge <= noon_break:
-                        morn.append((gs, ge))
-                    elif gs >= noon_break:
-                        aft.append((gs, ge))
-                    else:
-                        if (ge - noon_break).total_seconds() >= min_sec:
-                            aft.append((noon_break, ge))
-                        if (noon_break - gs).total_seconds() >= min_sec:
-                            morn.append((gs, noon_break))
+                morn, aft = self._split_at(gaps, noon_break)
                 return aft + morn
             return sorted(gaps, key=lambda g: (g[0].hour < 13, g[0]))
+        if pref in ("night", "late") and ref_day:
+            night_start = at(ref_day, "20:00")
+            earlier, night = self._split_at(gaps, night_start)
+            return night + list(reversed(earlier))
+        if pref == "early_morning" and ref_day:
+            morning_cutoff = at(ref_day, "07:00")
+            early, later = self._split_at(gaps, morning_cutoff)
+            return early + later
         if pref == "evening":
             return sorted(gaps, key=lambda g: g[0], reverse=True)
         return gaps  # morning / any: earliest first
@@ -153,25 +173,96 @@ class Scheduler:
         horizon = self.now + timedelta(days=w["horizon_days"])
         start_day = self.now
         earliest_str = str(earliest or "").strip()
+        earliest_has_time = False
         if earliest_str:
             if ":" in earliest_str:
                 e0 = parse_deadline(earliest_str)
                 if e0:
                     start_day = max(self.now, e0)
+                    earliest_has_time = True
             else:
                 e0 = parse_deadline(earliest_str[:10])
                 if e0:
                     start_day = max(self.now, e0.replace(hour=0, minute=0, second=0, microsecond=0))
         warnings = []
 
-        def attempt(limit, weekends, task_cap):
+        def attempt(limit, weekends, task_cap, off_hours=False):
             # returns blocks or None; works strictly on local copies without mutating self.busy
             busy, load, tload = list(self.busy), dict(self.load), {}
             blocks, cursor = [], start_day
+
+            def _try_place_chunk(st_obj, chunk_min, part_num, cur_dt):
+                """Try to place an uninterrupted block of exact length chunk_min >= cur_dt."""
+                for day in self._days(cur_dt, limit, weekends):
+                    dkey = day.strftime("%Y-%m-%d")
+                    room_day = w["max_day_min"] - load.get(dkey, 0)
+                    room_task = task_cap - tload.get(dkey, 0)
+                    room = min(room_day, room_task)
+                    if room < chunk_min:
+                        continue
+                    for gs, ge in self._order(self.gaps(day, busy_list=busy, allow_off_hours=off_hours), pref, day=day):
+                        if gs < cur_dt:
+                            gs = round_up(cur_dt)
+                            if ge - gs < timedelta(minutes=chunk_min):
+                                continue
+                        gap_min = int((ge - gs).total_seconds() // 60)
+                        if gap_min < chunk_min:
+                            continue
+                        s, e = gs, gs + timedelta(minutes=chunk_min)
+                        if pref == "evening" and gap_min > chunk_min:
+                            s, e = ge - timedelta(minutes=chunk_min), ge
+                            if s < cur_dt:
+                                s, e = gs, gs + timedelta(minutes=chunk_min)
+                        if e > limit:
+                            continue
+                        return dkey, s, e
+                return None
+
             for st in subtasks:
                 remaining = int(st["minutes"])
+                splittable = (st.get("splittable", True) is not False) and not bool(st.get("atomic", False))
+                single_limit = 240 if not splittable else max_block
                 part = 0
+
+                # 1. Prefer keeping the entire subtask in ONE uninterrupted block whenever it fits single_limit
+                if remaining <= single_limit:
+                    whole = _try_place_chunk(st, remaining, 1, cursor)
+                    if whole is not None:
+                        dkey, s, e = whole
+                        blocks.append({"key": st["key"], "title": st["title"], "part": 1,
+                                       "start": s.strftime("%Y-%m-%dT%H:%M"),
+                                       "end": e.strftime("%Y-%m-%dT%H:%M"), "minutes": remaining})
+                        buf = timedelta(minutes=w["buffer_min"])
+                        busy = merge(busy + [(s - buf, e + buf)])
+                        load[dkey] = load.get(dkey, 0) + remaining
+                        tload[dkey] = tload.get(dkey, 0) + remaining
+                        cursor = e
+                        continue
+                    if not splittable:
+                        return None, busy, load
+
+                # 2. Subtask exceeds max_block or could not fit whole: place in full target chunks before fragmenting
                 while remaining > 0:
+                    target_chunk = min(remaining, max_block)
+                    if 0 < remaining - target_chunk < w["min_block_min"]:
+                        target_chunk = max(w["min_block_min"], target_chunk - w["min_block_min"])
+                    if not splittable:
+                        return None, busy, load
+                    whole_chunk = _try_place_chunk(st, target_chunk, part + 1, cursor)
+                    if whole_chunk is not None:
+                        dkey, s, e = whole_chunk
+                        part += 1
+                        blocks.append({"key": st["key"], "title": st["title"], "part": part,
+                                       "start": s.strftime("%Y-%m-%dT%H:%M"),
+                                       "end": e.strftime("%Y-%m-%dT%H:%M"), "minutes": target_chunk})
+                        buf = timedelta(minutes=w["buffer_min"])
+                        busy = merge(busy + [(s - buf, e + buf)])
+                        load[dkey] = load.get(dkey, 0) + target_chunk
+                        tload[dkey] = tload.get(dkey, 0) + target_chunk
+                        remaining -= target_chunk
+                        cursor = e
+                        continue
+
                     placed = False
                     for day in self._days(cursor, limit, weekends):
                         dkey = day.strftime("%Y-%m-%d")
@@ -180,7 +271,7 @@ class Scheduler:
                         room = min(room_day, room_task)
                         if room < min(w["min_block_min"], remaining):
                             continue
-                        for gs, ge in self._order(self.gaps(day, busy_list=busy), pref, day=day):
+                        for gs, ge in self._order(self.gaps(day, busy_list=busy, allow_off_hours=off_hours), pref, day=day):
                             if gs < cursor:
                                 gs = round_up(cursor)
                                 if ge - gs < timedelta(minutes=min(w["min_block_min"], remaining)):
@@ -220,27 +311,50 @@ class Scheduler:
                         return None, busy, load
             return blocks, busy, load
 
+        earliest_outside_work = False
+        if earliest_has_time:
+            ws0 = at(start_day, self.w["day_start"])
+            we0 = at(start_day, self.w["day_end"])
+            if we0 <= ws0:
+                we0 = ws0.replace(hour=0, minute=0) + timedelta(days=1)
+            earliest_outside_work = start_day < ws0 or start_day >= we0
+
+        req_off_hours = pref in ("early_morning", "night", "late") or earliest_outside_work
         earliest_is_weekend = bool(earliest_str and start_day.weekday() not in self.w["days"])
+        base_cap = w["max_task_day_min"] if spread else w["max_day_min"]
         tries = []
         if deadline_dt:
             hard = deadline_dt - margin if deadline_dt - margin > self.now else deadline_dt
             horizon = max(horizon, deadline_dt + timedelta(days=14))
+            if req_off_hours:
+                tries.append((hard, earliest_is_weekend, base_cap, True, None))
+                if not earliest_is_weekend and w.get("weekend_if_needed", True):
+                    tries.append((hard, True, w["max_day_min"], True, "uses weekends / extended 24h hours to meet preference"))
             if earliest_is_weekend:
-                tries.append((hard, True, w["max_task_day_min"] if spread else w["max_day_min"], None))
-            tries.append((hard, False, w["max_task_day_min"] if spread else w["max_day_min"], None))
+                tries.append((hard, True, base_cap, False, None))
+            tries.append((hard, False, base_cap, False, None))
             if w.get("weekend_if_needed", True) and not earliest_is_weekend:
-                tries.append((hard, True, w["max_task_day_min"], "uses the weekend to meet the deadline"))
-            tries.append((deadline_dt, True, w["max_day_min"],
+                tries.append((hard, True, w["max_task_day_min"], False, "uses the weekend to meet the deadline"))
+            tries.append((hard, True, w["max_day_min"], True, "extends beyond configured working hours to fit before deadline"))
+            tries.append((deadline_dt, True, w["max_day_min"], False,
                           "packed tightly (less than %dh margin before the deadline)" % w["deadline_margin_hours"]))
-            tries.append((horizon, True, w["max_day_min"], "DOES NOT FIT before the deadline — some work lands after it"))
+            tries.append((deadline_dt, True, w["max_day_min"], True,
+                          "extends beyond configured working hours (tight deadline margin)"))
+            tries.append((horizon, True, w["max_day_min"], False, "DOES NOT FIT before the deadline — some work lands after it"))
+            tries.append((horizon, True, w["max_day_min"], True, "DOES NOT FIT before deadline — extended into 24h hours after it"))
         else:
+            if req_off_hours:
+                tries.append((horizon, earliest_is_weekend, base_cap, True, None))
+                if not earliest_is_weekend:
+                    tries.append((horizon, True, w["max_day_min"], True, "uses weekends / extended 24h hours"))
             if earliest_is_weekend:
-                tries.append((horizon, True, w["max_task_day_min"] if spread else w["max_day_min"], None))
-            tries.append((horizon, False, w["max_task_day_min"] if spread else w["max_day_min"], None))
+                tries.append((horizon, True, base_cap, False, None))
+            tries.append((horizon, False, base_cap, False, None))
             if not earliest_is_weekend:
-                tries.append((horizon, True, w["max_day_min"], "uses weekends (weekdays are full)"))
-        for limit, weekends, cap, note in tries:
-            blocks, busy, load = attempt(limit, weekends, cap)
+                tries.append((horizon, True, w["max_day_min"], False, "uses weekends (weekdays are full)"))
+            tries.append((horizon, True, w["max_day_min"], True, "extends beyond configured working hours (workdays are full)"))
+        for limit, weekends, cap, off_hrs, note in tries:
+            blocks, busy, load = attempt(limit, weekends, cap, off_hours=off_hrs)
             if blocks is not None:
                 self.busy, self.load = busy, load
                 if note:

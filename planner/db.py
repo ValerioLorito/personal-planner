@@ -171,6 +171,8 @@ class DB:
                 self.conn.execute("ALTER TABLE subtasks ADD COLUMN raw_minutes INTEGER DEFAULT 0")
             if "applied_mult" not in cols:
                 self.conn.execute("ALTER TABLE subtasks ADD COLUMN applied_mult REAL DEFAULT 1.0")
+            if "splittable" not in cols:
+                self.conn.execute("ALTER TABLE subtasks ADD COLUMN splittable INTEGER DEFAULT 1")
 
     def close(self):
         with self.lock:

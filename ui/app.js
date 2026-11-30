@@ -404,13 +404,85 @@ function connectSSE() {
       const msg = JSON.parse(e.data);
       if (msg.kind === 'toast') {
         showToast(msg.data.message, msg.data.level);
+        if (msg.data.level === 'error' && String(msg.data.message || '').startsWith('PlanTask failed:')) {
+          _finishActiveTaskJob(true);
+        }
       } else if (msg.kind === 'agent_trace') {
         appendTraceStep(msg.data);
-      } else if (msg.kind === 'tasks_changed' || msg.kind === 'habits_changed' || msg.kind === 'proposals_changed' || msg.kind === 'events_changed' || msg.kind === 'state_changed') {
+        if (msg.data && (msg.data.type === 'cancelled' || msg.data.type === 'final')) {
+          _finishActiveTaskJob(msg.data.type === 'cancelled');
+        }
+      } else if (msg.kind === 'tasks_changed') {
+        if (msg.data && msg.data.action && msg.data.action !== 'planning_started') {
+          _finishActiveTaskJob(msg.data.action === 'cancelled');
+        }
+        loadState();
+      } else if (msg.kind === 'habits_changed' || msg.kind === 'proposals_changed' || msg.kind === 'events_changed' || msg.kind === 'state_changed') {
         loadState();
       }
     } catch (err) {}
   };
+}
+
+let _activeTaskJob = null;
+
+function _setTaskAgentBusy(isBusy) {
+  const btnPlan = document.getElementById('btn-plan-task');
+  const btnStopPlan = document.getElementById('btn-stop-plan');
+  const btnStopTrace = document.getElementById('btn-stop-trace');
+  const btnDrawerAi = document.getElementById('btn-drawer-ai');
+  const btnDrawerStop = document.getElementById('btn-drawer-ai-stop');
+  const btnEvAi = document.getElementById('m-ev-btn-ai-resched');
+  const btnEvStop = document.getElementById('m-ev-btn-ai-stop');
+
+  if (btnPlan) {
+    btnPlan.disabled = isBusy;
+    const btnText = btnPlan.querySelector('.btn-text');
+    const btnSpinner = btnPlan.querySelector('.btn-spinner');
+    if (btnSpinner) btnSpinner.style.display = isBusy ? 'inline-block' : 'none';
+    if (btnText) btnText.textContent = isBusy ? 'Working...' : 'Ask Task Agent';
+  }
+  if (btnStopPlan) btnStopPlan.style.display = isBusy ? 'inline-flex' : 'none';
+  if (btnStopTrace) btnStopTrace.style.display = isBusy ? 'inline-flex' : 'none';
+
+  if (btnDrawerAi) {
+    btnDrawerAi.disabled = isBusy;
+    btnDrawerAi.textContent = isBusy ? 'Adjusting...' : 'Adjust with AI';
+  }
+  if (btnDrawerStop) btnDrawerStop.style.display = isBusy ? 'inline-flex' : 'none';
+
+  if (btnEvAi) {
+    btnEvAi.disabled = isBusy;
+    btnEvAi.textContent = isBusy ? 'Adjusting...' : 'Reschedule with AI';
+  }
+  if (btnEvStop) btnEvStop.style.display = isBusy ? 'inline-flex' : 'none';
+}
+
+function _finishActiveTaskJob(wasCancelled = false) {
+  const job = _activeTaskJob;
+  _activeTaskJob = null;
+  _setTaskAgentBusy(false);
+  if (!job) return;
+  if (wasCancelled) {
+    if (typeof job.onCancel === 'function') job.onCancel();
+  } else if (typeof job.onFinish === 'function') {
+    job.onFinish();
+  }
+}
+
+async function stopActiveTaskJob() {
+  const job = _activeTaskJob;
+  const jobId = job ? job.jobId : 'all';
+  if (job && job.abortController) {
+    try { job.abortController.abort(); } catch (_) {}
+  }
+  _finishActiveTaskJob(true);
+  const ts = document.getElementById('trace-status');
+  if (ts) ts.textContent = 'Stopped';
+  appendTraceStep({ type: 'cancelled', text: 'Stopped by user' });
+  try {
+    await api('/api/llm/cancel', { method: 'POST', body: { job_id: jobId } });
+  } catch (_) {}
 }
 
 function showToast(text, level = 'info') {
@@ -601,32 +673,10 @@ function renderScheduleGrid() {
   const showHabits = document.getElementById('toggle-habits').checked;
   const showMeetings = document.getElementById('toggle-meetings').checked;
 
-  // Default 08–20, widened so early lectures / late sessions are never clipped
-  let dayStartHour = 8;
-  let dayEndHour = 20;
+  // Show the full 24-hour day (00:00–24:00) so early-morning and late-night slots are always visible
+  const dayStartHour = 0;
+  const dayEndHour = 24;
   const hourHeight = 50;
-  {
-    const wkStart = new Date(mon), wkEnd = new Date(mon);
-    wkEnd.setDate(wkEnd.getDate() + 7);
-    const widen = (sStr, eStr) => {
-      const s0 = new Date(sStr), e0 = new Date(eStr);
-      if (isNaN(s0) || isNaN(e0) || s0 < wkStart || s0 >= wkEnd) return;
-      dayStartHour = Math.min(dayStartHour, s0.getHours());
-      const crossesMidnight = e0.getDate() !== s0.getDate();
-      const eh = crossesMidnight ? 24 : e0.getHours() + (e0.getMinutes() > 0 ? 1 : 0);
-      dayEndHour = Math.max(dayEndHour, eh);
-    };
-    (S.events || []).forEach(ev => { if (!isAllDayOrMultiDay(ev) && ev.start && ev.end) widen(ev.start, ev.end); });
-    (S.tasks || []).forEach(t => (t.blocks || []).forEach(b => {
-      if (b.status === 'proposed' && b.start && b.end) widen(b.start, b.end);
-    }));
-    const curNow = new Date();
-    if (curNow >= wkStart && curNow < wkEnd) {
-      dayStartHour = Math.min(dayStartHour, curNow.getHours());
-      dayEndHour = Math.max(dayEndHour, curNow.getHours() + 1);
-    }
-    dayEndHour = Math.min(24, dayEndHour);
-  }
 
   // Pre-collect events for each of the 7 days so we know if an all-day banner strip is needed
   const daysData = [];
@@ -648,11 +698,14 @@ function renderScheduleGrid() {
     const allDayEvs = matchingEvs.filter(e => isAllDayOrMultiDay(e));
     const timedEvs = matchingEvs.filter(e => !isAllDayOrMultiDay(e));
 
+    const renderedEvIds = new Set(matchingEvs.map(e => e.id).filter(Boolean));
     const proposedBlocks = [];
     (S.tasks || []).forEach(t => {
       (t.blocks || []).forEach(b => {
-        if (b.status === 'proposed' && b.start && b.start.startsWith(dayStr)) {
-          proposedBlocks.push({ ...b, task: t, isProposed: true });
+        if (!b.start || !b.start.startsWith(dayStr)) return;
+        const missingFromCal = !(b.event_id && renderedEvIds.has(b.event_id));
+        if (b.status === 'proposed' || (b.status === 'done' && missingFromCal)) {
+          proposedBlocks.push({ ...b, task: t, isProposed: b.status === 'proposed' });
         }
       });
     });
@@ -770,11 +823,17 @@ function renderScheduleGrid() {
 
 function scrollToNowLine(smooth = true) {
   const wrap = document.querySelector('.schedule-grid-wrap');
+  if (!wrap) return;
   const nowLine = document.getElementById('cal-now-line');
-  if (!wrap || !nowLine) return;
-  const lineTop = parseFloat(nowLine.style.top || '0');
-  const targetScroll = Math.max(0, lineTop - wrap.clientHeight * 0.38);
-  wrap.scrollTo({ top: targetScroll, behavior: smooth ? 'smooth' : 'auto' });
+  if (nowLine) {
+    const lineTop = parseFloat(nowLine.style.top || '0');
+    const targetScroll = Math.max(0, lineTop - wrap.clientHeight * 0.38);
+    wrap.scrollTo({ top: targetScroll, behavior: smooth ? 'smooth' : 'auto' });
+  } else {
+    const layout = S.gridLayout || { dayStartHour: 0, hourHeight: 50, headerOffset: 36 };
+    const defaultTop = ((8 - layout.dayStartHour) * layout.hourHeight) + layout.headerOffset;
+    wrap.scrollTo({ top: Math.max(0, defaultTop), behavior: smooth ? 'smooth' : 'auto' });
+  }
 }
 
 function initRealtimeClock() {
@@ -1132,7 +1191,23 @@ function renderTodayRail() {
   const todayStr = fmtDate(new Date());
   container.innerHTML = '';
 
-  const dayEvents = (S.events || []).filter(e => eventMatchesDay(e, todayStr))
+  const calEventsToday = (S.events || []).filter(e => eventMatchesDay(e, todayStr));
+  const todayEvIds = new Set(calEventsToday.map(e => e.id).filter(Boolean));
+  const extraDoneBlocks = [];
+  (S.tasks || []).forEach(t => {
+    (t.blocks || []).forEach(b => {
+      if (b.status === 'done' && b.start && b.start.startsWith(todayStr) && !(b.event_id && todayEvIds.has(b.event_id))) {
+        extraDoneBlocks.push({
+          ...b,
+          task: t,
+          title: b.title || t.title || 'Task',
+          notes: `planner:block=${b.id}\nplanner:task=${t.id}`,
+          _dbDoneBlock: true,
+        });
+      }
+    });
+  });
+  const dayEvents = [...calEventsToday, ...extraDoneBlocks]
     .sort((a, b) => (a.all_day ? -1 : 1) - (b.all_day ? -1 : 1) || (a.start || '').localeCompare(b.start || ''));
 
   if (dayEvents.length === 0) {
@@ -1144,15 +1219,15 @@ function renderTodayRail() {
     dayEvents.forEach(e => {
       const item = document.createElement('div');
       const isHabit = (e.calendar || '').toLowerCase().includes('habits');
-      const isBlock = (e.notes || '').includes('planner:block=');
-      const catClass = isBlock ? (getBlockCategory(e, false) === 'university' ? 'block-uni' : 'block-thesis') : '';
-      const isDone = isBlock && isBlockSubtaskDone(e, false);
+      const isBlock = !!e._dbDoneBlock || (e.notes || '').includes('planner:block=');
+      const catClass = isBlock ? (getBlockCategory(e, !!e._dbDoneBlock) === 'university' ? 'block-uni' : 'block-thesis') : '';
+      const isDone = isBlock && isBlockSubtaskDone(e, !!e._dbDoneBlock);
       const isAllDay = isAllDayOrMultiDay(e);
       const stMs = e.start ? new Date(e.start).getTime() : 0;
       const enMs = e.end ? new Date(e.end).getTime() : 0;
       const isOngoing = !isAllDay && stMs <= nowMs && enMs > nowMs;
       const isPast = !isAllDay && enMs > 0 && enMs <= nowMs;
-      const info = extractEventRichInfo(e, false);
+      const info = extractEventRichInfo(e, !!e._dbDoneBlock);
       item.className = `timeline-item ${isBlock ? 'block ' + catClass : (isHabit ? 'habit' : 'meeting')}${isOngoing ? ' is-ongoing' : ''}${isPast ? ' is-past' : ''}${isDone ? ' is-done' : ''}`;
       item.style.cursor = 'pointer';
       const timeLabel = isAllDay ? 'All day' : `${e.start.slice(11,16)}–${e.end.slice(11,16)}`;
@@ -1166,7 +1241,7 @@ function renderTodayRail() {
       ].filter(Boolean).join(' ');
       const titleHtml = isDone ? `<span class="timeline-title-text" style="text-decoration:line-through;opacity:0.85">${escapeHtml(e.title)}</span>` : `<span class="timeline-title-text">${escapeHtml(e.title)}</span>`;
       item.innerHTML = `${nowTag}${checkTag}<strong>${timeLabel}</strong> ${titleHtml}${calLabel}${doneTag}${extraBadges ? `<div style="margin-top:2px;font-size:10px;color:var(--text-muted)">${extraBadges}</div>` : ''}`;
-      item.addEventListener('click', () => openEventInspector(e, false));
+      item.addEventListener('click', () => openEventInspector(e, !!e._dbDoneBlock));
       container.appendChild(item);
     });
   }
@@ -1332,6 +1407,18 @@ function initTasksView() {
 
   const drawerAiInput = document.getElementById('drawer-ai-input');
   const btnDrawerAi = document.getElementById('btn-drawer-ai');
+  const btnDrawerAiStop = document.getElementById('btn-drawer-ai-stop');
+  if (btnDrawerAiStop) {
+    btnDrawerAiStop.addEventListener('click', () => stopActiveTaskJob());
+  }
+  const btnStopPlan = document.getElementById('btn-stop-plan');
+  if (btnStopPlan) {
+    btnStopPlan.addEventListener('click', () => stopActiveTaskJob());
+  }
+  const btnStopTrace = document.getElementById('btn-stop-trace');
+  if (btnStopTrace) {
+    btnStopTrace.addEventListener('click', () => stopActiveTaskJob());
+  }
   if (btnDrawerAi && drawerAiInput) {
     btnDrawerAi.addEventListener('click', () => {
       if (!S.activeTaskId) return;
@@ -1340,12 +1427,7 @@ function initTasksView() {
       const curTask = (S.tasks || []).find(x => x.id === S.activeTaskId);
       const cat = curTask ? curTask.category : '';
       drawerAiInput.value = '';
-      btnDrawerAi.disabled = true;
-      btnDrawerAi.textContent = 'Adjusting...';
-      startTaskPlanning(text, cat, S.activeTaskId).finally(() => {
-        btnDrawerAi.disabled = false;
-        btnDrawerAi.textContent = 'Adjust with AI';
-      });
+      startTaskPlanning(text, cat, S.activeTaskId);
     });
     drawerAiInput.addEventListener('keydown', e => {
       if (e.key === 'Enter') btnDrawerAi.click();
@@ -1353,43 +1435,40 @@ function initTasksView() {
   }
 }
 
-async function startTaskPlanning(text, category, targetTaskId = null) {
-  const btnPlan = document.getElementById('btn-plan-task');
+async function startTaskPlanning(text, category, targetTaskId = null, opts = {}) {
   const input = document.getElementById('task-input');
   const traceBox = document.getElementById('intake-trace-box');
   const traceSteps = document.getElementById('trace-steps');
   const traceStatus = document.getElementById('trace-status');
 
-  if (btnPlan) {
-    btnPlan.disabled = true;
-    const btnText = btnPlan.querySelector('.btn-text');
-    const btnSpinner = btnPlan.querySelector('.btn-spinner');
-    if (btnSpinner) btnSpinner.style.display = 'inline-block';
-    if (btnText) btnText.textContent = 'Working...';
-  }
+  const jobId = `job_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const abortController = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  _activeTaskJob = {
+    jobId,
+    targetTaskId,
+    abortController,
+    onFinish: opts.onFinish || null,
+    onCancel: opts.onCancel || null
+  };
+  _setTaskAgentBusy(true);
 
-  traceBox.style.display = 'block';
-  traceSteps.innerHTML = '';
-  traceStatus.textContent = 'Agent active...';
+  if (traceBox) traceBox.style.display = 'block';
+  if (traceSteps) traceSteps.innerHTML = '';
+  if (traceStatus) traceStatus.textContent = 'Agent active...';
 
   try {
     await api('/api/tasks', {
       method: 'POST',
-      body: { input_text: text, category, task_id: targetTaskId }
+      signal: abortController ? abortController.signal : undefined,
+      body: { input_text: text, category, task_id: targetTaskId, job_id: jobId }
     });
     if (input && !targetTaskId) input.value = '';
     showToast(targetTaskId ? 'Agent is updating task schedule...' : 'Agent is processing your request...', 'info');
   } catch (err) {
-    traceStatus.textContent = 'Error';
+    if (err && err.name === 'AbortError') return;
+    if (traceStatus) traceStatus.textContent = 'Error';
+    _finishActiveTaskJob(true);
     showToast('Failed to start agent: ' + err.message, 'error');
-  } finally {
-    if (btnPlan) {
-      btnPlan.disabled = false;
-      const btnText = btnPlan.querySelector('.btn-text');
-      const btnSpinner = btnPlan.querySelector('.btn-spinner');
-      if (btnSpinner) btnSpinner.style.display = 'none';
-      if (btnText) btnText.textContent = 'Ask Task Agent';
-    }
   }
 }
 
@@ -1408,6 +1487,10 @@ function appendTraceStep(step) {
     el.textContent = `✓ Plan ready: ${step.thought}`;
     const ts = document.getElementById('trace-status');
     if (ts) ts.textContent = 'Complete';
+  } else if (step.type === 'cancelled') {
+    el.textContent = `⏹ ${step.text || 'Stopped by user'}`;
+    const ts = document.getElementById('trace-status');
+    if (ts) ts.textContent = 'Stopped';
   } else if (step.type === 'error') {
     el.textContent = `Error: ${step.text}`;
     const ts = document.getElementById('trace-status');
@@ -1578,9 +1661,29 @@ function renderTaskDrawer(taskId) {
       <div style="display:flex;align-items:center;gap:6px">
         <span style="font-size:10px;color:var(--text-muted)">${escapeHtml(st.notes || '')}</span>
         ${isDone ? `<button type="button" class="btn btn-sm btn-icon btn-edit-sub-mins" title="Edit logged duration for this subtask">✎</button>` : ''}
+        <button type="button" class="btn btn-sm btn-icon btn-del-subtask" title="Remove subtask" style="color:var(--danger-text)">✕</button>
       </div>
     `;
     const chk = row.querySelector('input');
+    const delSubBtn = row.querySelector('.btn-del-subtask');
+    if (delSubBtn) {
+      delSubBtn.addEventListener('click', async (e) => {
+        e.stopPropagation();
+        if (t.status === 'scheduled') {
+          const ok = await uiConfirm(`Remove subtask "${st.title}" and its linked Calendar block(s)?`, 'Remove Subtask');
+          if (!ok) return;
+        }
+        delSubBtn.disabled = true;
+        try {
+          await api(`/api/tasks/${t.id}/subtasks/${st.id}`, { method: 'DELETE' });
+          showToast(`Removed subtask '${st.title}'`, 'info');
+          loadState();
+        } catch (err) {
+          delSubBtn.disabled = false;
+          showToast('Failed to remove subtask: ' + err.message, 'error');
+        }
+      });
+    }
     const promptSubtaskMinutes = (onCancelRestore) => {
       openCheckinDialog({
         title: isDone ? 'Update Subtask Duration' : 'Complete Subtask',
@@ -1989,7 +2092,8 @@ function findNextFreeSlot(fromStart, durationMins, excludeBlock) {
     return (isNaN(h) ? defH : h) * 60 + (isNaN(m) ? defM : m);
   };
   const startBound = parseHm(work.day_start, 9, 0);
-  const endBound = parseHm(work.day_end, 19, 0);
+  let endBound = parseHm(work.day_end, 19, 0);
+  if (endBound <= startBound) endBound = 24 * 60;
   const workDays = Array.isArray(work.days) ? work.days : [0, 1, 2, 3, 4]; // Mon=0..Sun=6
   const includeWeekends = work.weekend_if_needed !== false;
 
@@ -2224,13 +2328,33 @@ function openHabitModal(habit = null) {
   setTimeout(() => document.getElementById('m-habit-name').focus(), 40);
 }
 
+let _habitChatAbort = null;
+let _habitChatJobId = null;
+
+async function stopHabitChat() {
+  const jid = _habitChatJobId || 'all';
+  if (_habitChatAbort) {
+    try { _habitChatAbort.abort(); } catch (_) {}
+  }
+  try {
+    await api('/api/llm/cancel', { method: 'POST', body: { job_id: jid } });
+  } catch (_) {}
+}
+
 async function sendHabitChat(text) {
   if (isHabitChatBuffering) return;
   const container = document.getElementById('habits-chat-messages');
   const chatInput = document.getElementById('habits-chat-input');
   const btnSend = document.getElementById('btn-send-habit-chat');
+  const btnStop = document.getElementById('btn-stop-habit-chat');
 
   isHabitChatBuffering = true;
+  _habitChatJobId = `habit_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  _habitChatAbort = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  if (btnStop) {
+    btnStop.style.display = 'inline-flex';
+    btnStop.onclick = () => stopHabitChat();
+  }
 
   // 1. Append user bubble
   const userBubble = document.createElement('div');
@@ -2263,7 +2387,8 @@ async function sendHabitChat(text) {
   try {
     const data = await api('/api/habits/chat', {
       method: 'POST',
-      body: { message: text }
+      signal: _habitChatAbort ? _habitChatAbort.signal : undefined,
+      body: { message: text, job_id: _habitChatJobId }
     });
 
     if (thinkingBubble.parentNode) {
@@ -2272,40 +2397,42 @@ async function sendHabitChat(text) {
 
     const agentBubble = document.createElement('div');
     agentBubble.className = 'chat-bubble chat-agent';
-    let html = escapeHtml(data.reply || '').replace(/\n/g, '<br>');
-    if (data.actions_taken && data.actions_taken.length > 0) {
-      html += '<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:6px">' +
-        data.actions_taken.map(a => `<span class="chat-action-badge">${escapeHtml(a)}</span>`).join('') +
-        '</div>';
+    if (data && data.cancelled) {
+      agentBubble.innerHTML = `<span style="color:var(--text-muted)">⏹ Stopped by user.</span>`;
+    } else {
+      let html = escapeHtml(data.reply || '').replace(/\n/g, '<br>');
+      if (data.actions_taken && data.actions_taken.length > 0) {
+        html += '<div style="margin-top:8px;display:flex;flex-wrap:wrap;gap:6px">' +
+          data.actions_taken.map(a => `<span class="chat-action-badge">${escapeHtml(a)}</span>`).join('') +
+          '</div>';
+      }
+      agentBubble.innerHTML = html;
+      loadState();
     }
-    agentBubble.innerHTML = html;
     container.appendChild(agentBubble);
     if (agentBubble.offsetHeight > container.clientHeight * 0.6) {
       container.scrollTop = agentBubble.offsetTop - container.offsetTop - 8;
     }
-    loadState();
   } catch (err) {
     if (thinkingBubble.parentNode) {
       thinkingBubble.parentNode.removeChild(thinkingBubble);
     }
     const errBubble = document.createElement('div');
     errBubble.className = 'chat-bubble chat-agent';
-    errBubble.style.borderColor = 'var(--danger)';
-    errBubble.innerHTML = `<strong>Error:</strong> ${escapeHtml(err.message || 'Failed to get agent response')}`;
-    container.appendChild(errBubble);
-    showToast(err.message || 'Agent call failed', 'error');
-  } catch (err) {
-    if (thinkingBubble.parentNode) {
-      thinkingBubble.parentNode.removeChild(thinkingBubble);
+    if (err && err.name === 'AbortError') {
+      errBubble.innerHTML = `<span style="color:var(--text-muted)">⏹ Stopped by user.</span>`;
+      showToast('Habit agent stopped', 'info');
+    } else {
+      errBubble.style.borderColor = 'var(--danger)';
+      errBubble.innerHTML = `<strong>Error:</strong> ${escapeHtml(err.message || 'Failed to get agent response')}`;
+      showToast(err.message || 'Agent call failed', 'error');
     }
-    const errBubble = document.createElement('div');
-    errBubble.className = 'chat-bubble chat-agent';
-    errBubble.style.borderColor = 'var(--danger)';
-    errBubble.innerHTML = `<strong>Connection error:</strong> ${escapeHtml(String(err))}`;
     container.appendChild(errBubble);
-    showToast('Habit chat failed: ' + err, 'error');
   } finally {
     isHabitChatBuffering = false;
+    _habitChatAbort = null;
+    _habitChatJobId = null;
+    if (btnStop) btnStop.style.display = 'none';
     btnSend.disabled = false;
     btnSend.textContent = 'Send';
     chatInput.disabled = false;
@@ -3784,6 +3911,11 @@ function initEventInspector() {
     });
   }
 
+  const btnAiStop = document.getElementById('m-ev-btn-ai-stop');
+  if (btnAiStop) {
+    btnAiStop.addEventListener('click', () => stopActiveTaskJob());
+  }
+
   if (btnAiResched && inputAiResched) {
     const runCalendarAiResched = async () => {
       if (!currentInspectedEvent || !currentInspectedEvent.task_id) return;
@@ -3791,18 +3923,15 @@ function initEventInspector() {
       if (!text) return showToast('Type how you want to reschedule this task', 'warning');
       const tid = currentInspectedEvent.task_id;
       const cat = currentInspectedEvent.category || (currentInspectedEvent._linkedTask ? currentInspectedEvent._linkedTask.category : '');
-      btnAiResched.disabled = true;
-      btnAiResched.textContent = 'Adjusting...';
-      closeModal();
-      showToast('Agent is rescheduling task subtasks...', 'info');
-      try {
-        await startTaskPlanning(text, cat, tid);
-      } catch (err) {
-        showToast('Reschedule failed: ' + err.message, 'error');
-      } finally {
-        btnAiResched.disabled = false;
-        btnAiResched.textContent = 'Reschedule with AI';
-      }
+      inputAiResched.value = '';
+      showToast('Agent is updating task...', 'info');
+      await startTaskPlanning(text, cat, tid, {
+        onFinish: () => {
+          closeModal();
+          loadState();
+        },
+        onCancel: () => {}
+      });
     };
     btnAiResched.addEventListener('click', runCalendarAiResched);
     inputAiResched.addEventListener('keydown', e => {

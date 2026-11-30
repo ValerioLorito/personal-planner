@@ -27,6 +27,31 @@ class App:
         self.watcher = None
         self.calendar_error = ""
         self._last_cal_write_ts = 0.0
+        self._llm_jobs_lock = threading.Lock()
+        self._llm_jobs: dict[str, threading.Event] = {}
+
+    def register_llm_job(self, job_id: str) -> threading.Event:
+        evt = threading.Event()
+        with self._llm_jobs_lock:
+            self._llm_jobs[str(job_id)] = evt
+        return evt
+
+    def cancel_llm_job(self, job_id: str = None) -> int:
+        with self._llm_jobs_lock:
+            if job_id and job_id != "all":
+                evt = self._llm_jobs.get(str(job_id))
+                if evt:
+                    evt.set()
+                    return 1
+                return 0
+            count = len(self._llm_jobs)
+            for evt in self._llm_jobs.values():
+                evt.set()
+            return count
+
+    def clear_llm_job(self, job_id: str) -> None:
+        with self._llm_jobs_lock:
+            self._llm_jobs.pop(str(job_id), None)
 
     def note_cal_write(self) -> None:
         import time

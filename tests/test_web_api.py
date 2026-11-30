@@ -112,6 +112,32 @@ class TestWebAPI(unittest.TestCase):
             with urlopen(req) as resp:
                 self.assertEqual(resp.status, 200)
                 self.assertTrue(json.loads(resp.read().decode()).get("ok"))
+
+            # Cancel LLM endpoint registers/triggers cleanly
+            self.app.register_llm_job("api-job-1")
+            req_cancel = Request(
+                f"http://127.0.0.1:{self.port}/api/llm/cancel",
+                data=json.dumps({"job_id": "api-job-1"}).encode(),
+                headers={"Content-Type": "application/json"},
+            )
+            with urlopen(req_cancel) as resp:
+                self.assertEqual(resp.status, 200)
+                c_data = json.loads(resp.read().decode())
+                self.assertTrue(c_data.get("ok"))
+                self.assertEqual(c_data.get("cancelled"), 1)
+            self.app.clear_llm_job("api-job-1")
+
+            # DELETE /api/tasks/<tid>/subtasks/<sid>
+            from planner import tasks_mgr
+            t = tasks_mgr.submit_task_input(self.app, "Implement LLM pipeline and evaluate", category="thesis")
+            tid = t["id"]
+            sid = t["subtasks"][0]["id"]
+            req_del_sub = Request(f"http://127.0.0.1:{self.port}/api/tasks/{tid}/subtasks/{sid}", method="DELETE")
+            with urlopen(req_del_sub) as resp:
+                self.assertEqual(resp.status, 200)
+                s_data = json.loads(resp.read().decode())
+                self.assertTrue(s_data.get("ok"))
+                self.assertFalse(any(s["id"] == sid for s in s_data["task"]["subtasks"]))
         except (PermissionError, OSError):
             self.skipTest("Local socket connection restricted by sandbox")
 

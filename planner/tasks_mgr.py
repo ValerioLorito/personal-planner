@@ -109,8 +109,10 @@ def find_conflicting_events(app, start, end, exclude_task_id: int = None, exclud
     return conflicts
 
 
-def find_nearest_free_slot(app, target_start, duration_minutes: int, exclude_task_id: int = None, exclude_block_id: int = None) -> tuple[datetime, datetime]:
-    """Finds the closest non-overlapping free slot inside working hours fitting duration_minutes."""
+def find_nearest_free_slot(app, target_start, duration_minutes: int, exclude_task_id: int = None,
+                           exclude_block_id: int = None, allow_off_hours: bool = False) -> tuple[datetime, datetime]:
+    """Finds the closest non-overlapping free slot fitting duration_minutes (respecting work hours unless an off-hours slot is requested)."""
+    from .scheduler import at
     s_dt = dt(str(target_start)[:16]) if isinstance(target_start, str) else target_start
     dur = max(15, int(duration_minutes or 30))
     e_dt = s_dt + timedelta(minutes=dur)
@@ -122,14 +124,15 @@ def find_nearest_free_slot(app, target_start, duration_minutes: int, exclude_tas
 
     w = app.cfg.get("work", {})
     work_days = w.get("days", [0, 1, 2, 3, 4])
-    day_start_h, day_start_m = hm(w.get("day_start", "09:00"))
-    day_end_h, day_end_m = hm(w.get("day_end", "19:00"))
-    ws = s_dt.replace(hour=day_start_h, minute=day_start_m, second=0, microsecond=0)
-    we = s_dt.replace(hour=day_end_h, minute=day_end_m, second=0, microsecond=0)
+    ws = at(s_dt, w.get("day_start", "09:00"))
+    we = at(s_dt, w.get("day_end", "19:00"))
+    if we <= ws:
+        we = ws.replace(hour=0, minute=0) + timedelta(days=1)
     is_target_workday = s_dt.weekday() in work_days or bool(w.get("weekend_if_needed", True))
+    requested_off_hours = allow_off_hours or s_dt < ws or e_dt > we
 
-    if (not conflicts and not busy_overlap and is_target_workday
-            and s_dt >= ws and e_dt <= we and s_dt >= now_dt - timedelta(minutes=5)):
+    if (not conflicts and not busy_overlap and (requested_off_hours or is_target_workday)
+            and s_dt >= now_dt - timedelta(minutes=5)):
         return s_dt, e_dt
 
     sch = Scheduler(app.cfg, busy=busy, now=now_dt)
@@ -139,9 +142,9 @@ def find_nearest_free_slot(app, target_start, duration_minutes: int, exclude_tas
     for day_offset in range(28):
         d_day = (search_origin + timedelta(days=day_offset)).replace(hour=0, minute=0, second=0, microsecond=0)
         is_work_day = d_day.weekday() in work_days
-        if not is_work_day and not w.get("weekend_if_needed", True):
+        if not requested_off_hours and not is_work_day and not w.get("weekend_if_needed", True):
             continue
-        gaps = sch.gaps(d_day)
+        gaps = sch.gaps(d_day, allow_off_hours=requested_off_hours)
         for gs, ge in gaps:
             gap_dur = (ge - gs).total_seconds() / 60
             if gap_dur < dur:
@@ -174,8 +177,97 @@ def find_nearest_free_slot(app, target_start, duration_minutes: int, exclude_tas
     raise ValueError(f"No free working slot of {dur}m available near {s_dt.strftime('%Y-%m-%d %H:%M')}")
 
 
-def submit_task_input(app, input_text: str, category: str = "", target_task_id: int = None, on_trace=None) -> dict:
+def _place_llm_planned_blocks(app, task_id: int, task_title: str, target_cal: str,
+                              sub_keys: list, planned_blocks: list, busy: list,
+                              load: dict, warnings: list, pinned: int = 0) -> set:
+    """Validates and inserts LLM-chosen planned_blocks directly, nudging only colliding or past slots."""
+    covered_sub_ids = set()
+    if not isinstance(planned_blocks, list) or not planned_blocks:
+        return covered_sub_ids
+
+    now_dt = datetime.now()
+    sub_by_key = {sk["key"]: sk for sk in sub_keys if sk.get("key") is not None}
+
+    for i, pb in enumerate(planned_blocks):
+        if not isinstance(pb, dict) or not pb.get("start"):
+            continue
+        sub_obj = None
+        if pb.get("subtask_id") is not None and int(pb["subtask_id"]) in sub_by_key:
+            sub_obj = sub_by_key[int(pb["subtask_id"])]
+        elif pb.get("subtask_index") is not None:
+            idx_1 = int(pb["subtask_index"])
+            if 1 <= idx_1 <= len(sub_keys):
+                sub_obj = sub_keys[idx_1 - 1]
+        if sub_obj is None and sub_keys:
+            sub_obj = sub_keys[min(i, len(sub_keys) - 1)]
+
+        sub_ref = sub_obj["key"] if sub_obj else None
+        default_dur = int(sub_obj["minutes"]) if sub_obj else 60
+
+        try:
+            s_dt = dt(str(pb["start"]).strip()[:16])
+            if pb.get("end"):
+                e_dt = dt(str(pb["end"]).strip()[:16])
+                dur_m = max(15, int((e_dt - s_dt).total_seconds() // 60))
+            else:
+                dur_m = max(15, default_dur)
+                e_dt = s_dt + timedelta(minutes=dur_m)
+        except Exception as exc:
+            warnings.append(f"Skipped invalid LLM slot ({pb.get('start')}): {exc}")
+            continue
+
+        # Accept the LLM's exact slot verbatim if it is not in the past and does not collide with calendar/local busy
+        conflicts = find_conflicting_events(app, s_dt, e_dt, exclude_task_id=task_id)
+        local_overlap = any(bs < e_dt and be > s_dt for bs, be in busy)
+        if s_dt >= now_dt - timedelta(minutes=5) and not conflicts and not local_overlap:
+            free_s, free_e = s_dt, e_dt
+        else:
+            try:
+                # Pass allow_off_hours=True when nudging so LLM's chosen time-of-day stays respected
+                free_s, free_e = find_nearest_free_slot(
+                    app, max(s_dt, now_dt), dur_m, exclude_task_id=task_id, allow_off_hours=True
+                )
+                # Ensure nudged slot doesn't overlap previously placed LLM blocks of this same task
+                while any(bs < free_e and be > free_s for bs, be in busy):
+                    free_s, free_e = find_nearest_free_slot(
+                        app, free_e + timedelta(minutes=10), dur_m, exclude_task_id=task_id, allow_off_hours=True
+                    )
+                reason = "conflict with existing event" if (conflicts or local_overlap) else "slot was in the past"
+                warnings.append(
+                    f"Adjusted LLM slot {s_dt.strftime('%Y-%m-%d %H:%M')} to "
+                    f"{free_s.strftime('%Y-%m-%d %H:%M')}–{free_e.strftime('%H:%M')} ({reason})."
+                )
+            except Exception as exc:
+                warnings.append(f"Could not place LLM slot ({pb.get('start')}): {exc}")
+                continue
+
+        if sub_ref is not None:
+            covered_sub_ids.add(sub_ref)
+        b_title = (pb.get("title") or "").strip() or (
+            f"{task_title} ({sub_obj['title']})" if (sub_obj and len(sub_keys) > 1) else task_title
+        )
+        app.db.insert("blocks", {
+            "task_id": task_id,
+            "subtask_id": sub_ref,
+            "start": free_s.strftime("%Y-%m-%dT%H:%M"),
+            "end": free_e.strftime("%Y-%m-%dT%H:%M"),
+            "status": "proposed",
+            "calendar": target_cal,
+            "event_id": "",
+            "title": b_title,
+            "pinned": pinned
+        })
+        busy.append((free_s, free_e))
+        dk = free_s.strftime("%Y-%m-%d")
+        load[dk] = load.get(dk, 0) + int((free_e - free_s).total_seconds() // 60)
+
+    return covered_sub_ids
+
+
+def submit_task_input(app, input_text: str, category: str = "", target_task_id: int = None,
+                      on_trace=None, cancel_event=None) -> dict:
     """Runs the task agent to either edit/reschedule existing tasks or create & plan a new task."""
+    from .llm import LLMCancelled
     app.notify("tasks_changed", {"action": "planning_started", "id": target_task_id or 0})
 
     stub = {
@@ -184,7 +276,9 @@ def submit_task_input(app, input_text: str, category: str = "", target_task_id: 
         "input_text": input_text.strip(),
         "category": category.strip(),
     }
-    plan, trace = task_agent.run(app, stub, on_trace=on_trace)
+    plan, trace = task_agent.run(app, stub, on_trace=on_trace, cancel_event=cancel_event)
+    if cancel_event and cancel_event.is_set():
+        raise LLMCancelled("Stopped by user")
 
     # Mode A: Modify / reschedule existing task(s)
     if plan.get("mode") == "edit_existing":
@@ -206,6 +300,7 @@ def submit_task_input(app, input_text: str, category: str = "", target_task_id: 
             "raw_minutes": raw_m,
             "minutes": scaled_m,
             "applied_mult": mult,
+            "splittable": 0 if s.get("splittable") is False else 1,
             "notes": s.get("notes", ""),
         })
     total_est = sum(s["minutes"] for s in scaled_subs)
@@ -240,14 +335,20 @@ def submit_task_input(app, input_text: str, category: str = "", target_task_id: 
             "raw_minutes": s["raw_minutes"],
             "applied_mult": s["applied_mult"],
             "minutes": s["minutes"],
+            "splittable": s.get("splittable", 1),
             "notes": s.get("notes", ""),
             "status": "todo"
         })
-        sub_keys.append({"key": sid, "title": s["title"], "minutes": s["minutes"]})
+        sub_keys.append({
+            "key": sid,
+            "title": s["title"],
+            "minutes": s["minutes"],
+            "splittable": bool(s.get("splittable", 1)),
+        })
 
     warnings = list(plan.get("warnings") or [])
     prefs = plan.get("prefs") or {}
-    fixed_blocks = prefs.get("fixed_blocks")
+    llm_blocks = prefs.get("planned_blocks") or prefs.get("fixed_blocks")
     target_cal = app.calendar_for(plan["category"])
     busy = app.busy(exclude_task_id=task_id)
     load = app.day_load(exclude_task_id=task_id)
@@ -263,50 +364,10 @@ def submit_task_input(app, input_text: str, category: str = "", target_task_id: 
                     f"~{cap['free_minutes']}m free across {cap['work_days']} day(s)."
                 )
 
-    covered_sub_ids = set()
-    if isinstance(fixed_blocks, list) and fixed_blocks:
-        for i, fb in enumerate(fixed_blocks):
-            if not isinstance(fb, dict) or not fb.get("start"):
-                continue
-            try:
-                s_dt = dt(str(fb["start"]).strip()[:16])
-                dur_m = sub_keys[min(i, len(sub_keys) - 1)]["minutes"] if sub_keys else 60
-                if fb.get("end"):
-                    e_dt = dt(str(fb["end"]).strip()[:16])
-                    dur_m = max(15, int((e_dt - s_dt).total_seconds() // 60))
-                free_s, free_e = find_nearest_free_slot(app, s_dt, dur_m, exclude_task_id=task_id)
-            except Exception as exc:
-                warnings.append(f"Skipped fixed block hint ({fb.get('start')}): {exc}")
-                continue
-
-            if free_s != s_dt:
-                warnings.append(
-                    f"Shifted requested slot {s_dt.strftime('%Y-%m-%d %H:%M')} to "
-                    f"{free_s.strftime('%Y-%m-%d %H:%M')}–{free_e.strftime('%H:%M')} to fit working hours/free time."
-                )
-
-            s_str = free_s.strftime("%Y-%m-%dT%H:%M")
-            e_str = free_e.strftime("%Y-%m-%dT%H:%M")
-            sub_ref = sub_keys[i]["key"] if i < len(sub_keys) else (sub_keys[-1]["key"] if sub_keys else None)
-            if sub_ref is not None:
-                covered_sub_ids.add(sub_ref)
-            b_title = fb.get("title") or (
-                f"{plan['title']} ({sub_keys[min(i, len(sub_keys)-1)]['title']})" if len(sub_keys) > 1 else plan["title"]
-            )
-            app.db.insert("blocks", {
-                "task_id": task_id,
-                "subtask_id": sub_ref,
-                "start": s_str,
-                "end": e_str,
-                "status": "proposed",
-                "calendar": target_cal,
-                "event_id": "",
-                "title": b_title,
-                "pinned": 1
-            })
-            busy.append((free_s, free_e))
-            dk = free_s.strftime("%Y-%m-%d")
-            load[dk] = load.get(dk, 0) + int((free_e - free_s).total_seconds() // 60)
+    covered_sub_ids = _place_llm_planned_blocks(
+        app, task_id, plan["title"], target_cal, sub_keys, llm_blocks,
+        busy, load, warnings, pinned=0
+    )
 
     rem_subs = [sk for sk in sub_keys if sk["key"] not in covered_sub_ids]
     if rem_subs:
@@ -405,8 +466,8 @@ def _clean_task_calendar_events(app, task_id: int, known_event_ids: list = None,
 
 
 def reschedule_task_blocks(app, task_id: int, earliest: str = None, preferred_time: str = None,
-                           deadline: str = None) -> dict:
-    """Re-places remaining unfinished blocks of an existing task under updated scheduling constraints."""
+                           deadline: str = None, planned_blocks: list = None) -> dict:
+    """Re-places remaining unfinished blocks of an existing task using LLM planned_blocks first, with deterministic fallback."""
     t = app.db.one("SELECT * FROM tasks WHERE id=?", (task_id,))
     if not t:
         raise ValueError(f"Task #{task_id} not found")
@@ -417,7 +478,9 @@ def reschedule_task_blocks(app, task_id: int, earliest: str = None, preferred_ti
             prefs["earliest"] = str(earliest).strip()
         else:
             prefs.pop("earliest", None)
-    if preferred_time in ("morning", "afternoon", "evening", "any"):
+    if preferred_time == "late":
+        preferred_time = "night"
+    if preferred_time in ("early_morning", "morning", "afternoon", "evening", "night", "any"):
         prefs["preferred_time"] = preferred_time
     new_dl = t.get("deadline") or ""
     if deadline is not None:
@@ -452,7 +515,8 @@ def reschedule_task_blocks(app, task_id: int, earliest: str = None, preferred_ti
         app.db.x(f"DELETE FROM blocks WHERE id IN ({placeholders})", tuple(del_block_ids))
 
     if subs:
-        sub_keys = [{"key": s["id"], "title": s["title"], "minutes": s["minutes"]}
+        sub_keys = [{"key": s["id"], "title": s["title"], "minutes": s["minutes"],
+                     "splittable": bool(s.get("splittable", 1))}
                     for s in subs if s.get("status") != "done"]
     else:
         sub_keys = [{"key": None, "title": t["title"] or "Work", "minutes": max(30, int(t.get("estimate_minutes") or 60))}]
@@ -468,17 +532,38 @@ def reschedule_task_blocks(app, task_id: int, earliest: str = None, preferred_ti
         except Exception:
             pass
 
-    sch = Scheduler(app.cfg, busy=busy, load=load)
-    placement = sch.place(
-        subtasks=sub_keys,
-        deadline=new_dl,
-        earliest=prefs.get("earliest"),
-        pref=prefs.get("preferred_time", "any"),
-        max_block=prefs.get("max_block_minutes"),
-        spread=prefs.get("spread", True)
+    warnings = []
+    target_cal = app.calendar_for(t["category"])
+    covered_sub_ids = _place_llm_planned_blocks(
+        app, task_id, t["title"], target_cal, sub_keys, planned_blocks,
+        busy, load, warnings, pinned=0
     )
 
-    warnings = list(placement.get("warnings") or [])
+    rem_subs = [sk for sk in sub_keys if sk["key"] not in covered_sub_ids]
+    if rem_subs:
+        sch = Scheduler(app.cfg, busy=busy, load=load)
+        placement = sch.place(
+            subtasks=rem_subs,
+            deadline=new_dl,
+            earliest=prefs.get("earliest"),
+            pref=prefs.get("preferred_time", "any"),
+            max_block=prefs.get("max_block_minutes"),
+            spread=prefs.get("spread", True)
+        )
+        warnings.extend(placement.get("warnings") or [])
+        for b in placement["blocks"]:
+            app.db.insert("blocks", {
+                "task_id": task_id,
+                "subtask_id": b["key"],
+                "start": b["start"],
+                "end": b["end"],
+                "status": "proposed",
+                "calendar": target_cal,
+                "event_id": "",
+                "title": f"{t['title']} ({b['title']})" if len(sub_keys) > 1 else t["title"],
+                "pinned": 0
+            })
+
     if new_dl:
         dl_dt = parse_deadline(new_dl)
         if dl_dt:
@@ -492,19 +577,6 @@ def reschedule_task_blocks(app, task_id: int, earliest: str = None, preferred_ti
                 )
 
     app.db.update("tasks", task_id, {"warnings_json": warnings})
-    target_cal = app.calendar_for(t["category"])
-    for b in placement["blocks"]:
-        app.db.insert("blocks", {
-            "task_id": task_id,
-            "subtask_id": b["key"],
-            "start": b["start"],
-            "end": b["end"],
-            "status": "proposed",
-            "calendar": target_cal,
-            "event_id": "",
-            "title": f"{t['title']} ({b['title']})" if len(sub_keys) > 1 else t["title"],
-            "pinned": 0
-        })
 
     if t.get("status") == "scheduled":
         return schedule_task(app, task_id)
@@ -616,7 +688,8 @@ def apply_task_edits(app, edits: list, reply: str = "", trace: list = None,
                     app, tid,
                     earliest=e.get("earliest"),
                     preferred_time=e.get("preferred_time"),
-                    deadline=e.get("deadline")
+                    deadline=e.get("deadline"),
+                    planned_blocks=e.get("planned_blocks")
                 )
                 applied.append(f"Rescheduled task #{tid}")
 
@@ -667,6 +740,19 @@ def apply_task_edits(app, edits: list, reply: str = "", trace: list = None,
                     f"Created Inbox confirmation proposal #{pid} to remove Block #{bid}"
                     if pid else f"Pending confirmation already exists to remove Block #{bid}"
                 )
+
+            elif action in ("remove_subtask", "delete_subtask"):
+                if not tid:
+                    errors.append("remove_subtask requires a valid task_id")
+                    continue
+                sid = _to_int(e.get("subtask_id"))
+                sidx = _to_int(e.get("subtask_index") or e.get("index"))
+                stitle = e.get("title") or e.get("subtask_title") or ""
+                if sid is None and sidx is None and not str(stitle).strip():
+                    errors.append("remove_subtask requires subtask_id, subtask_index, or title")
+                    continue
+                rem_res = remove_subtask(app, tid, subtask_id=sid, index=sidx, title_query=stitle)
+                applied.append(f"Removed subtask '{rem_res.get('removed_title', '')}' from task #{tid}")
 
             elif action == "add_block" and tid and e.get("new_start"):
                 t_row = app.db.one("SELECT * FROM tasks WHERE id=?", (tid,))
@@ -1265,6 +1351,65 @@ def remove_block(app, block_id: int) -> bool:
     return True
 
 
+def remove_subtask(app, task_id: int, subtask_id: int = None, index: int = None, title_query: str = None) -> dict:
+    """Removes a subtask and any linked calendar blocks from a task, updating indices and total estimate."""
+    tid = int(task_id)
+    t = app.db.one("SELECT * FROM tasks WHERE id=?", (tid,))
+    if not t:
+        raise ValueError(f"Task #{tid} not found")
+
+    subs = app.db.q("SELECT * FROM subtasks WHERE task_id=? ORDER BY idx, id", (tid,))
+    target = None
+    if subtask_id is not None:
+        sid = int(subtask_id)
+        target = next((s for s in subs if int(s["id"]) == sid), None)
+    elif index is not None:
+        idx_1 = int(index)
+        if 1 <= idx_1 <= len(subs):
+            target = subs[idx_1 - 1]
+    if target is None and title_query:
+        q = str(title_query).strip().lower()
+        target = next((s for s in subs if q and q in (s.get("title") or "").lower()), None)
+
+    if not target:
+        raise ValueError(f"Matching subtask not found on Task #{tid}")
+
+    sid = int(target["id"])
+    removed_title = target.get("title") or f"Subtask #{sid}"
+
+    linked_blocks = app.db.q("SELECT * FROM blocks WHERE task_id=? AND subtask_id=?", (tid, sid))
+    for b in linked_blocks:
+        if b.get("event_id"):
+            try:
+                app.cal.delete(b["event_id"])
+                app.note_cal_write()
+            except Exception:
+                pass
+        app.db.x("DELETE FROM blocks WHERE id=?", (b["id"],))
+
+    app.db.x("DELETE FROM subtasks WHERE id=?", (sid,))
+    rem_subs = app.db.q("SELECT * FROM subtasks WHERE task_id=? ORDER BY idx, id", (tid,))
+    for new_i, rs in enumerate(rem_subs):
+        if rs.get("idx") != new_i:
+            app.db.update("subtasks", rs["id"], {"idx": new_i})
+
+    new_est = sum(int(rs.get("minutes") or 0) for rs in rem_subs)
+    updates = {"estimate_minutes": new_est, "updated_at": now_iso()}
+    if rem_subs and all(rs.get("status") == "done" for rs in rem_subs):
+        updates["status"] = "done"
+    elif not rem_subs and not app.db.q("SELECT id FROM blocks WHERE task_id=? AND status='scheduled'", (tid,)):
+        if t.get("status") == "scheduled":
+            updates["status"] = "draft"
+    app.db.update("tasks", tid, updates)
+
+    app.db.log("subtask_removed", f"Removed subtask '{removed_title}' from task #{tid}")
+    app.notify("tasks_changed", {"action": "subtask_removed", "id": tid, "subtask_id": sid})
+    app.notify("events_changed", {"action": "subtask_removed", "id": tid})
+    full = get_task_full(app, tid) or {}
+    full["removed_title"] = removed_title
+    return full
+
+
 def complete_subtask(app, subtask_id: int, actual_minutes: int = None, done: bool = True) -> dict:
     s = app.db.one("SELECT * FROM subtasks WHERE id=?", (subtask_id,))
     if not s:
@@ -1309,17 +1454,8 @@ def complete_subtask(app, subtask_id: int, actual_minutes: int = None, done: boo
         "actual_minutes": reported_mins,
         "done_at": now
     })
-    now_dt = datetime.now()
-    for sb in app.db.q("SELECT * FROM blocks WHERE subtask_id=?", (subtask_id,)):
-        if sb.get("event_id"):
-            try:
-                if dt(sb["start"]) > now_dt:
-                    app.cal.delete(sb["event_id"])
-                    app.note_cal_write()
-                    app.db.update("blocks", sb["id"], {"event_id": ""})
-            except Exception:
-                pass
-        app.db.update("blocks", sb["id"], {"status": "done"})
+    # Mark linked blocks done while preserving their Calendar events so ticked tasks stay visible on the calendar
+    app.db.x("UPDATE blocks SET status='done' WHERE subtask_id=?", (subtask_id,))
 
     # Check if all subtasks are done
     all_subs = app.db.q("SELECT status FROM subtasks WHERE task_id=?", (s["task_id"],))

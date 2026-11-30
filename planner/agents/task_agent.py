@@ -41,12 +41,12 @@ If the user asks to move, reschedule, change the date/time/deadline, rename, or 
   ]
 }
 Rules for MODE A:
-- CRITICAL BORDER INSTRUCTION: Work blocks must NEVER overlap with any calendar commitment, habit (e.g. Daily Prep, Lunch Break, Gym), or other task block. They must sit strictly within the listed "# Free working time windows per day".
-- Use "move_block" when moving a specific block (or a single-block task) to a specific date/time. Verify that "new_start".."new_end" falls completely inside one of the listed Free windows for that day. If the requested time is busy or overlaps with an event/habit, adjust to the closest available Free window or use "reschedule_task" with "earliest" and "preferred_time". Note: moving a block of a multi-subtask task automatically realigns the task's subtask sequence (1 -> 2 -> 3 -> 4) in chronological order!
-- Use "reschedule_task" when the user wants to reschedule the entire subtask set of a task (or push remaining subtasks forward): set "task_id", and optionally "earliest" (e.g. "YYYY-MM-DD" or "YYYY-MM-DDTHH:MM") and "preferred_time" ("morning"|"afternoon"|"evening"|"any"). The scheduler will automatically place all remaining subtasks sequentially into free calendar gaps without collisions.
+- CRITICAL BORDER INSTRUCTION: You (the LLM) are the primary scheduler. Work blocks must NEVER overlap with any calendar commitment, habit (e.g. Daily Prep, Lunch Break, Gym), or other task block. Pick exact slots strictly inside the listed free windows (either Core Free or Off-hours 24h free when requested or appropriate).
+- Use "move_block" when moving a specific block (or a single-block task) to a specific date/time ("new_start".."new_end"). You may schedule into ANY free 24-hour slot including early morning (00:00–07:00) or night (20:00–24:00) when requested or needed. Note: moving a block of a multi-subtask task automatically realigns the task's subtask sequence (1 -> 2 -> 3 -> 4) in chronological order!
+- Use "reschedule_task" when the user wants to reschedule the entire subtask set of a task (or push remaining subtasks forward): set "task_id" AND directly choose the exact new slots in "planned_blocks": [{"subtask_id": <int>, "subtask_index": <1-based int>, "start": "YYYY-MM-DDTHH:MM", "end": "YYYY-MM-DDTHH:MM"}, ...] in sequential subtask order, keeping each atomic subtask in ONE uninterrupted block (do not split a subtask unless it exceeds a free window and is splittable). Also optionally include "earliest" and "preferred_time" ("early_morning"|"morning"|"afternoon"|"evening"|"night"|"any") as fallback metadata.
 - Use "swap_blocks" when the user wants to switch/swap the time slots of two scheduled blocks in the calendar (either between two different tasks or within the same task): set "block_id" and "other_block_id".
 - Use "realign_subtasks" when the user asks to fix or reorder a task's blocks so that subtasks follow their strict sequential order (1, 2, 3...) chronologically: set "task_id".
-- Use "update_deadline" to change a task's deadline, "rename_task" to rename it, "remove_block" to delete one block, "add_block" to add a new block at new_start..new_end, or "delete_task" to delete the task.
+- Use "update_deadline" to change a task's deadline, "rename_task" to rename it, "remove_block" to delete one block, "add_block" to add a new block at new_start..new_end, "remove_subtask" (with "task_id" and "subtask_id" — or 1-based "subtask_index" / "title") to delete an unwanted subtask along with its linked calendar block(s) and update total estimate, or "delete_task" to delete the task.
 - TARGET TASK ENFORCEMENT: When "# ACTIVE TARGET TASK (Opened in Drawer): Task #<id>" is present, the user is inside that specific task's detail window. All edits ("move_block", "reschedule_task", etc.) MUST use this exact task_id and its block_id(s). You must NEVER select, edit, or reschedule any other task from other existing open tasks.
 - TASK MATCHING: When no target task is specified and the user asks to move/reschedule a task by name, course, or topic (e.g. "Exercise Sheet 3", "Hybrid Quantum"), find the best matching task in "# Existing open tasks & their blocks" and use its exact "id" as "task_id". Never fabricate or guess a task_id or block_id that is not listed.
 - CRITICAL FOR "reply": Always use the EXACT title of the task from "# Existing open tasks" when referencing it in "reply" (e.g. "Rescheduled Task #<id> (<exact title>)"). Never attribute a different task's name to a task ID.
@@ -60,9 +60,12 @@ Given a new task description you must:
 3. Find the deadline: from the user's words, from the material (e.g. due dates in an assignment PDF),
    or from calendar events (exams, submissions, presentations, PI meetings). If none exists, infer a sensible
    target date and say so.
-4. Estimate the RAW uncalibrated effort in minutes (do NOT pre-multiply by calibration ratios — the scheduler applies the user's empirical multiplier automatically; use the beliefs for constraints and preferences).
-5. Decide whether to split it into ordered, concrete subtasks (each 15–180 min, each a thing you can finish),
-   its complexity, priority and when it should be worked on (scheduling preferences). If the user explicitly requested a specific date and time slot for the new task (e.g. "on Wednesday from 15:00 to 16:30"), set it as a hint in "fixed_blocks": [{"title": "...", "start": "YYYY-MM-DDTHH:MM", "end": "YYYY-MM-DDTHH:MM"}] inside "scheduling" (never in the past; if busy, the scheduler will move it to the nearest free slot).
+4. Estimate the RAW uncalibrated effort in minutes in "subtasks[i].minutes" (do NOT pre-multiply "subtasks[i].minutes" by calibration ratios — keep it raw so calibration remains accurate).
+5. Decide whether to split the task into ordered, concrete subtasks (each 15–180 min, each a thing you can finish in one sitting; set "splittable": false on any subtask that MUST be done uninterrupted all at once — e.g. practice exam, full experiment run, focused session).
+6. SCHEDULE THE SUBTASKS DIRECTLY: You (the LLM) are the primary scheduler. Choose the exact calendar slots for EVERY subtask in "planned_blocks": [{"subtask_index": 1, "title": "...", "start": "YYYY-MM-DDTHH:MM", "end": "YYYY-MM-DDTHH:MM"}, ...] inside "scheduling".
+   - Size each planned block to the calibrated duration (~round(raw_minutes * category_multiplier) from "# Calibration" below).
+   - Place every block strictly inside the listed free windows (Core Free, or Off-hours 24h free 00:00–07:00 / 20:00–24:00 when appropriate or requested), never in the past and never overlapping existing commitments, habits, or each other.
+   - Respect the user's beliefs, energy patterns, deadline, and sequential subtask order (1 -> 2 -> 3...), keeping each subtask in ONE uninterrupted block unless it truly needs splitting.
 
 The final object for MODE B must have this shape:
 {
@@ -78,11 +81,11 @@ The final object for MODE B must have this shape:
   "deadline_source": "<'user' | 'calendar: <event>' | 'file: <path>' | 'inferred: <why>'>",
   "priority": 1|2|3,
   "deep_work": true|false,
-  "subtasks": [{"title": "...", "minutes": <int>, "notes": "<what exactly to do>"}],
-  "scheduling": {"earliest": "YYYY-MM-DD" or null, "preferred_time": "morning|afternoon|evening|any",
+  "subtasks": [{"title": "...", "minutes": <int>, "splittable": true|false, "notes": "<what exactly to do>"}],
+  "scheduling": {"earliest": "YYYY-MM-DD" or null, "preferred_time": "early_morning|morning|afternoon|evening|night|any",
                  "max_block_minutes": <15..180>, "spread": true|false, "notes": "<timing reasoning>",
-                 "fixed_blocks": [{"title": "...", "start": "YYYY-MM-DDTHH:MM", "end": "YYYY-MM-DDTHH:MM"}] or null},
-  "rationale": "<why this raw estimate, split and timing; mention deadline>"
+                 "planned_blocks": [{"subtask_index": <1-based int>, "title": "...", "start": "YYYY-MM-DDTHH:MM", "end": "YYYY-MM-DDTHH:MM"}]},
+  "rationale": "<why this raw estimate, split and chosen calendar slots; mention deadline>"
 }
 Complexity guide: S < 1h, M 1–3h, L 3–8h, XL > 8h. Priority 1 = urgent/important.
 The subtasks' minutes must sum to estimate_minutes (one subtask if it should not be split).
@@ -220,14 +223,14 @@ def build_context(app, task: dict) -> str:
               memory.calibration_text(app.db, scope or None),
               "", "# Beliefs about this user", memory.beliefs_text(app.db, belief_scopes)]
 
-    from ..scheduler import Scheduler, free_capacity_before
+    from ..scheduler import Scheduler, at, free_capacity_before
     w = cfg["work"]
-    parts += ["", "# Free working time windows per day (work days %s, %s–%s; max %dm/day; weekend fallback=%s)" % (
-        ",".join("MTWTFSS"[d] for d in w["days"]), w["day_start"], w["day_end"],
-        int(w.get("max_day_minutes", 360)), "on" if w.get("weekend_if_needed", True) else "off")]
+    parts += ["", "# Free working time windows per day (core work days %s, %s–%s; off-hours 00:00–%s & %s–24:00 also schedulable when requested/needed; max %dm/day; weekend fallback=%s)" % (
+        ",".join("MTWTFSS"[d] for d in w["days"]), w["day_start"], w["day_end"], w["day_start"], w["day_end"],
+        int(w.get("max_day_min", 360)), "on" if w.get("weekend_if_needed", True) else "off")]
     busy_all = app.busy(exclude_task_id=target_tid)
     load = app.day_load()
-    max_day_m = int(w.get("max_day_minutes", 360))
+    max_day_m = int(w.get("max_day_min", 360))
     sch = Scheduler(cfg, busy=busy_all, now=now)
     for day_i in range(14):
         d_day = (now + timedelta(days=day_i)).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -235,14 +238,26 @@ def build_context(app, task: dict) -> str:
         if not d_is_work and not w.get("weekend_if_needed", True):
             continue
         gaps = sch.gaps(d_day)
+        all_gaps = sch.gaps(d_day, allow_off_hours=True)
+        ws = at(d_day, w["day_start"])
+        we = at(d_day, w["day_end"])
+        if we <= ws:
+            we = d_day + timedelta(days=1)
+        off_gaps = [g for g in all_gaps if g[0] < ws or g[1] > we]
+        def _fmt_g(g):
+            end_lbl = "24:00" if g[1].hour == 0 and g[1].minute == 0 and g[1] > g[0] else g[1].strftime("%H:%M")
+            return f"{g[0].strftime('%H:%M')}–{end_lbl}"
         day_kind = "workday" if d_is_work else "weekend"
         day_str = f"{d_day.strftime('%Y-%m-%d (%a)')} [{day_kind}]"
         rem_cap = max(0, max_day_m - load.get(d_day.strftime("%Y-%m-%d"), 0))
+        off_str = (", ".join(_fmt_g(g) for g in off_gaps)) if off_gaps else "none"
         if gaps and rem_cap > 0:
-            gaps_str = ", ".join(f"{g[0].strftime('%H:%M')}–{g[1].strftime('%H:%M')}" for g in gaps)
+            gaps_str = ", ".join(_fmt_g(g) for g in gaps)
             total_m = min(rem_cap, sum(int((g[1] - g[0]).total_seconds() // 60) for g in gaps))
-            parts.append(f"- {day_str}: Free [{gaps_str}] ({total_m}m schedulable, {rem_cap}m daily cap left)")
-        elif gaps:
+            parts.append(f"- {day_str}: Core Free [{gaps_str}] ({total_m}m schedulable, {rem_cap}m cap left) | Off-hours 24h free [{off_str}]")
+        elif rem_cap > 0 and off_gaps:
+            parts.append(f"- {day_str}: Core hours full | Off-hours 24h free [{off_str}] ({rem_cap}m cap left)")
+        elif all_gaps:
             parts.append(f"- {day_str}: Daily task cap reached (0m cap left)")
         else:
             parts.append(f"- {day_str}: Fully booked")
@@ -283,13 +298,16 @@ def _extract_partial_from_trace(trace: list) -> dict:
     return partial
 
 
-def run(app, task: dict, on_trace=None) -> tuple[dict, list]:
+def run(app, task: dict, on_trace=None, cancel_event=None) -> tuple[dict, list]:
+    from ..llm import LLMCancelled
     agent = Agent(app.llm, "task", SYSTEM, source_tools(app) + calendar_tools(app),
                   max_steps=int(app.cfg["llm"].get("max_steps", 4)), on_trace=on_trace,
-                  looks_final=_looks_final)
+                  looks_final=_looks_final, cancel_event=cancel_event)
     try:
         plan = agent.run(build_context(app, task))
         return normalize(app, plan, task), agent.trace
+    except LLMCancelled:
+        raise
     except Exception as e:
         partial = _extract_partial_from_trace(agent.trace)
         plan = heuristic(app, task, str(e), partial=partial)
@@ -311,6 +329,38 @@ def _as_int(v):
         return None
 
 
+def _normalize_block_list(raw_blocks) -> list:
+    out = []
+    if not isinstance(raw_blocks, list):
+        return out
+    for fb in raw_blocks:
+        if not isinstance(fb, dict):
+            continue
+        try:
+            fs = datetime.fromisoformat(str(fb.get("start") or "").strip()[:16])
+            fe = datetime.fromisoformat(str(fb.get("end") or "").strip()[:16])
+        except ValueError:
+            continue
+        if fs.tzinfo is not None:
+            fs = fs.astimezone().replace(tzinfo=None)
+        if fe.tzinfo is not None:
+            fe = fe.astimezone().replace(tzinfo=None)
+        if fe > fs:
+            entry = {
+                "title": str(fb.get("title") or "")[:120],
+                "start": fs.strftime("%Y-%m-%dT%H:%M"),
+                "end": fe.strftime("%Y-%m-%dT%H:%M"),
+            }
+            sid = _as_int(fb.get("subtask_id"))
+            sidx = _as_int(fb.get("subtask_index") or fb.get("index"))
+            if sid is not None:
+                entry["subtask_id"] = sid
+            if sidx is not None:
+                entry["subtask_index"] = sidx
+            out.append(entry)
+    return out
+
+
 def normalize(app, plan: dict, task: dict) -> dict:
     target_tid = task.get("target_task_id")
     if plan.get("mode") == "edit_existing" and isinstance(plan.get("edits"), list):
@@ -325,11 +375,13 @@ def normalize(app, plan: dict, task: dict) -> dict:
                 parsed_tid = _as_int(item["task_id"])
                 if parsed_tid is not None:
                     item["task_id"] = parsed_tid
-            for bk in ("block_id", "other_block_id"):
+            for bk in ("block_id", "other_block_id", "subtask_id", "subtask_index", "index"):
                 if bk in item and item[bk] is not None:
                     parsed_bid = _as_int(item[bk])
                     if parsed_bid is not None:
                         item[bk] = parsed_bid
+            if "planned_blocks" in item:
+                item["planned_blocks"] = _normalize_block_list(item.get("planned_blocks"))
             edits.append(item)
         return {
             "mode": "edit_existing",
@@ -353,8 +405,9 @@ def normalize(app, plan: dict, task: dict) -> dict:
             m = 0
         if m <= 0:
             continue
+        is_splittable = not (s.get("splittable") is False or s.get("atomic") is True)
         subs.append({"title": str(s.get("title", "Work"))[:140], "minutes": max(15, min(m, 600)),
-                     "notes": str(s.get("notes", ""))[:600]})
+                     "splittable": is_splittable, "notes": str(s.get("notes", ""))[:600]})
     try:
         est = int(float(plan.get("estimate_minutes") or 0))
     except (TypeError, ValueError):
@@ -372,24 +425,8 @@ def normalize(app, plan: dict, task: dict) -> dict:
     max_bm = _as_int(sched.get("max_block_minutes"))
     if max_bm is not None:
         max_bm = max(15, min(180, max_bm))
-    valid_fixed = []
-    if isinstance(sched.get("fixed_blocks"), list):
-        for fb in sched["fixed_blocks"]:
-            if not isinstance(fb, dict):
-                continue
-            try:
-                fs = datetime.fromisoformat(str(fb.get("start") or "")[:16])
-                fe = datetime.fromisoformat(str(fb.get("end") or "")[:16])
-            except ValueError:
-                continue
-            if fs.tzinfo is not None:
-                fs = fs.astimezone().replace(tzinfo=None)
-            if fe.tzinfo is not None:
-                fe = fe.astimezone().replace(tzinfo=None)
-            if fe > fs and fe > now:
-                valid_fixed.append({"title": str(fb.get("title") or "Work")[:120],
-                                    "start": fs.strftime("%Y-%m-%dT%H:%M"),
-                                    "end": fe.strftime("%Y-%m-%dT%H:%M")})
+    raw_planned = sched.get("planned_blocks") or plan.get("planned_blocks") or sched.get("fixed_blocks")
+    valid_planned = _normalize_block_list(raw_planned)
     cx = str(plan.get("complexity", "")).upper()
     if cx not in ("S", "M", "L", "XL"):
         cx = "S" if est < 60 else "M" if est <= 180 else "L" if est <= 480 else "XL"
@@ -413,11 +450,14 @@ def normalize(app, plan: dict, task: dict) -> dict:
         "subtasks": subs,
         "warnings": warnings,
         "prefs": {"earliest": sched.get("earliest"),
-                  "preferred_time": sched.get("preferred_time") if sched.get("preferred_time") in
-                  ("morning", "afternoon", "evening", "any") else ("morning" if plan.get("deep_work") else "any"),
+                  "preferred_time": ("night" if sched.get("preferred_time") == "late" else sched.get("preferred_time"))
+                  if sched.get("preferred_time") in
+                  ("early_morning", "morning", "afternoon", "evening", "night", "late", "any")
+                  else ("morning" if plan.get("deep_work") else "any"),
                   "max_block_minutes": max_bm,
                   "spread": sched.get("spread", True) is not False,
-                  "fixed_blocks": valid_fixed or None,
+                  "planned_blocks": valid_planned or None,
+                  "fixed_blocks": valid_planned or None,
                   "notes": str(sched.get("notes", ""))[:400]},
         "rationale": str(plan.get("rationale", ""))[:1500],
     }
@@ -435,6 +475,8 @@ def _parse_relative_target_time(raw_text: str, now: datetime) -> tuple[str | Non
     found_date = None
     if "tomorrow" in low:
         found_date = (now + timedelta(days=1)).strftime("%Y-%m-%d")
+    elif "today" in low or "tonight" in low or "this evening" in low:
+        found_date = now.strftime("%Y-%m-%d")
     else:
         for idx, day_name in enumerate(days):
             if re.search(rf"\b{day_name}\b", low):
@@ -493,9 +535,41 @@ def heuristic(app, task: dict, reason: str, partial: dict = None) -> dict:
         target_b = app.db.q("SELECT * FROM blocks WHERE task_id=? ORDER BY start", (int(target_tid),))
         first_bid = target_b[0]["id"] if target_b else None
 
+        if re.search(r"\b(remove|delete|drop)\b.*\bsubtask\b", raw_text, re.I):
+            m_sub_num = re.search(r"subtask\s*#?\s*(\d+)", raw_text, re.I)
+            sub_idx = int(m_sub_num.group(1)) if m_sub_num else None
+            if not sub_idx:
+                if re.search(r"\bfirst\b", raw_text, re.I):
+                    sub_idx = 1
+                elif re.search(r"\bsecond\b", raw_text, re.I):
+                    sub_idx = 2
+                elif re.search(r"\blast\b", raw_text, re.I):
+                    subs_cnt = len(app.db.q("SELECT id FROM subtasks WHERE task_id=?", (int(target_tid),)))
+                    sub_idx = subs_cnt if subs_cnt > 0 else None
+            m_quote = re.search(r"[\"']([^\"']+)[\"']", raw_text)
+            sub_title = m_quote.group(1).strip() if m_quote else None
+            edit_obj = {"action": "remove_subtask", "task_id": int(target_tid)}
+            if sub_idx:
+                edit_obj["subtask_index"] = sub_idx
+            if sub_title:
+                edit_obj["title"] = sub_title
+            return {
+                "mode": "edit_existing",
+                "reply": f"Removed subtask from Task #{target_tid} ({t_title}).",
+                "edits": [edit_obj]
+            }
+
         found_date, found_time = _parse_relative_target_time(raw_text, datetime.now())
         earliest_val = f"{found_date}T{found_time}" if (found_date and found_time) else found_date
-        pref = "morning" if "morning" in raw_text.lower() else ("afternoon" if "afternoon" in raw_text.lower() else ("evening" if "evening" in raw_text.lower() else None))
+        low_raw = raw_text.lower()
+        pref = (
+            "early_morning" if "early morning" in low_raw
+            else "night" if any(k in low_raw for k in ("night", "tonight", "late"))
+            else "morning" if "morning" in low_raw
+            else "afternoon" if "afternoon" in low_raw
+            else "evening" if "evening" in low_raw
+            else None
+        )
 
         is_resched = bool(re.search(r"\b(reschedule|postpone|subtask|all\s+subtasks)\b", raw_text, re.I))
         if len(target_b) > 1 or is_resched or not first_bid:
