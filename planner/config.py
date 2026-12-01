@@ -26,19 +26,19 @@ UI_DIR = os.path.join(APP_ROOT, "ui")
 
 DEFAULTS = {
     "port": 8765,
-    # ---- knowledge sources (read-only) ----
+    # ---- knowledge sources (read-only; configured per user via Folders & Calendars UI) ----
     "thesis": {
         "label": "Thesis",
-        "root": "~/Desktop/commonsense-atlas",
+        "root": "",
         "skip_dirs": ["data", "external", ".git", "node_modules", "__pycache__",
                       ".venv", "venv", "build", "dist", ".ipynb_checkpoints",
                       "wandb", "outputs", "checkpoints", "logs"],
     },
     "university": {
-        "root": "~/Desktop/iCloud/SAPIENZA/ERASMUS",
-        "exclude": ["OeAD"],                 # subfolders that are not courses
+        "root": "",
+        "exclude": [],                       # subfolders that are not courses
         # extra words that identify a course in calendar event titles,
-        # e.g. {"HYBRID QUANTUM": ["191.023", "quantum"]}
+        # e.g. {"Algorithms": ["CS101", "algo"]}
         "aliases": {},
     },
     # ---- calendars ----
@@ -47,8 +47,7 @@ DEFAULTS = {
         "university": "University",          # courses / secondary calendar
         "habits": "Habits",                  # recurring habits calendar
         "read_also": [],                     # empty = auto-inherit all non-ignored calendars
-        "ignore": ["Birthdays", "Siri Suggestions", "Scheduled Reminders",
-                   "Festività in Italia", "Festività italiane", "Holidays"],
+        "ignore": ["Birthdays", "Siri Suggestions", "Scheduled Reminders", "Holidays"],
     },
     # ---- working pattern for placement ----
     "work": {

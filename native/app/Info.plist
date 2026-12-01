@@ -32,9 +32,9 @@
 		<true/>
 	</dict>
 	<key>NSCalendarsFullAccessUsageDescription</key>
-	<string>Planner needs access to your Thesis, University, and Habits calendars to schedule work and sync commitments.</string>
+	<string>Planner needs access to your Apple Calendars to schedule work blocks and sync commitments.</string>
 	<key>NSCalendarsUsageDescription</key>
-	<string>Planner needs access to your Thesis, University, and Habits calendars to schedule work and sync commitments.</string>
+	<string>Planner needs access to your Apple Calendars to schedule work blocks and sync commitments.</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
 	<key>NSHumanReadableCopyright</key>
@@ -42,6 +42,6 @@
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
 	<key>ProjectRoot</key>
-	<string>/Users/macos/Desktop/personal-planner</string>
+	<string></string>
 </dict>
 </plist>

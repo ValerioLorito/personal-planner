@@ -11,11 +11,13 @@ SOURCE="$SCRIPT_DIR/app/Launcher.swift"
 PLIST_SOURCE="$SCRIPT_DIR/app/Info.plist"
 ICON_SOURCE="$SCRIPT_DIR/app/icon/AppIcon.icns"
 SWIFTC="/usr/bin/swiftc"
+ARCH="$(uname -m)"
+TARGET="${ARCH}-apple-macosx14.0"
 
 mkdir -p "$BUILD_DIR" /tmp/swift_cache
 
-echo "==> Compiling native helper plannerkit..."
-"$SWIFTC" -O -swift-version 5 -target arm64-apple-macosx14.0 \
+echo "==> Compiling native helper plannerkit ($TARGET)..."
+"$SWIFTC" -O -swift-version 5 -target "$TARGET" \
     -module-cache-path /tmp/swift_cache \
     -framework EventKit -framework PDFKit \
     -Xlinker -sectcreate -Xlinker __TEXT -Xlinker __info_plist -Xlinker "$SCRIPT_DIR/helper/Info.plist" \
@@ -23,8 +25,8 @@ echo "==> Compiling native helper plannerkit..."
     -o "$BUILD_DIR/plannerkit"
 codesign --force --sign - --identifier dev.local.planner.kit "$BUILD_DIR/plannerkit"
 
-echo "==> Compiling $APP_NAME launcher..."
-"$SWIFTC" -O -swift-version 5 -target arm64-apple-macosx14.0 \
+echo "==> Compiling $APP_NAME launcher ($TARGET)..."
+"$SWIFTC" -O -swift-version 5 -target "$TARGET" \
     -module-cache-path /tmp/swift_cache \
     -framework AppKit -framework WebKit \
     -module-name PlannerLauncher \

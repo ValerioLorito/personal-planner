@@ -1062,7 +1062,7 @@ function getTileSizeClass(height) {
 function getBlockCategory(item, isBlock = false) {
   const cal = ((item && item.calendar) || '').toLowerCase();
   if (cal.includes('thesis')) return 'thesis';
-  if (cal.includes('uni') || cal.includes('erasmus') || cal.includes('sapienza') || cal.includes('course')) return 'university';
+  if (cal.includes('uni') || cal.includes('course') || cal.includes('class') || cal.includes('study')) return 'university';
   const info = extractEventRichInfo(item, isBlock);
   if (info.linkedTask) {
     if (info.linkedTask.category === 'thesis') return 'thesis';
@@ -3486,7 +3486,7 @@ function renderWsSourcesList() {
       </div>
       <div class="ws-src-excl-row" style="display:${src.mode === 'subfolders' ? 'flex' : 'none'};gap:8px;align-items:center">
         <label style="font-size:11px;color:var(--text-muted);white-space:nowrap">Ignore subfolders (comma-separated):</label>
-        <input type="text" class="input-text ws-src-excl flex-1" value="${escapeHtml(exclStr)}" placeholder="e.g. Archive, OeAD, .git" style="font-size:11.5px;padding:4px 8px">
+        <input type="text" class="input-text ws-src-excl flex-1" value="${escapeHtml(exclStr)}" placeholder="e.g. Archive, tmp, .git" style="font-size:11.5px;padding:4px 8px">
       </div>
       <div class="ws-source-status">
         <span class="ws-src-status-lbl" style="color:${statusColor}">${escapeHtml(statusText)}</span>

@@ -89,7 +89,7 @@ def get_configured_sources(cfg: dict) -> list:
     if not isinstance(raw_sources, list):
         raw_sources = []
         t = cfg.get("thesis") or {}
-        if t.get("root") or t.get("label"):
+        if t.get("root"):
             raw_sources.append({
                 "id": "thesis",
                 "label": t.get("label") or "Thesis",
