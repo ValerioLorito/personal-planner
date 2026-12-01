@@ -288,8 +288,18 @@ function updateStatusPills() {
       : '📁 Choose Folders…';
   }
 
-  // Badges
-  document.getElementById('task-count').textContent = (S.tasks || []).length;
+  // Badges: count remaining (uncompleted) subtasks across active tasks (fallback 1 if an active task has no subtasks)
+  const activeTasks = (S.tasks || []).filter(t => t.status !== 'done' && t.status !== 'cancelled');
+  const activeSubtasks = activeTasks.reduce((acc, t) => {
+    const subs = t.subtasks || [];
+    if (subs.length === 0) return acc + 1;
+    return acc + subs.filter(s => s.status !== 'done').length;
+  }, 0);
+  const taskBadge = document.getElementById('task-count');
+  if (taskBadge) {
+    taskBadge.textContent = activeSubtasks;
+    taskBadge.title = `${activeTasks.length} active task${activeTasks.length === 1 ? '' : 's'} · ${activeSubtasks} remaining subtask${activeSubtasks === 1 ? '' : 's'}`;
+  }
   document.getElementById('habit-count').textContent = (S.habits || []).length;
   
   const pendingProps = (S.proposals || []).filter(p => p.status === 'pending');
